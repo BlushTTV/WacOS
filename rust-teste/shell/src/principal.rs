@@ -2399,6 +2399,9 @@ pub(crate) fn check_fullscreen() {
     }
 }
 unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
+    if obj == OBJID_WINDOW.0 {
+        crate::papel_din::janela_mudou();
+    }
     // maximizada por cima da barra/do Dock (issue #24)
     if ev == EVENT_OBJECT_LOCATIONCHANGE && obj == OBJID_WINDOW.0 && !h.0.is_null() && GetAncestor(h, GA_ROOT) == h {
         limites::maximizada(h);

@@ -20,7 +20,8 @@
 //! imagens paradas são só quadro parado (o HEIC escolhe a imagem pela hora, pelo Sol ou pelo tema e troca sozinho).
 //!
 //! Quando para (o PC do usuário já roda com muita memória ocupada):
-//! - Pausado: um app cobre os monitores (sobra menos de 15% à vista), um jogo do Modo Jogo na frente ou a tela apagada:
+//! - Um monitor coberto (sobra menos de 15% à vista) com outro à vista: só ele para, no último quadro.
+//! - Pausado: um app cobre todos os monitores (sobra menos de 15% à vista), um jogo do Modo Jogo na frente ou a tela apagada:
 //!   o vídeo para no quadro em que estava e nada é desenhado (0 ms de CPU, medido).
 //! - Dormindo: pausado há 20 s, a economia de energia (leve::economia) ou "Pausar" no Ajustes: o motor sai; a mesa
 //!   mostra o quadro parado. Ao acordar o vídeo volta de onde estava.
@@ -57,6 +58,8 @@ const WM_PD_ESTADO: u32 = WM_APP + 4;
 const WM_PD_MESA: u32 = WM_APP + 3;
 /// Shell -> motor (WM_COPYDATA): o som mudou ("1"/"0")
 const K_SOM: usize = 1;
+/// Shell -> motor (WM_COPYDATA): os monitores cobertos ("esquerda,topo,direita,base;..."): só eles param
+const K_PARADOS: usize = 2;
 /// motor -> Shell (WM_COPYDATA, dwData = tipo | geração << 8)
 pub const K_MOSTRANDO: usize = 1;
 pub const K_PARADO: usize = 2;
@@ -240,6 +243,17 @@ pub struct MotorCfg {
 fn hex(t: &str) -> String {
     t.bytes().map(|b| format!("{b:02x}")).collect()
 }
+fn texto_retangulos(v: &[RECT]) -> String {
+    v.iter().map(|r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom)).collect::<Vec<_>>().join(";")
+}
+fn ler_retangulos(t: &str) -> Vec<RECT> {
+    t.split(';')
+        .filter_map(|q| {
+            let n: Vec<i32> = q.split(',').filter_map(|x| x.parse().ok()).collect();
+            (n.len() == 4).then(|| RECT { left: n[0], top: n[1], right: n[2], bottom: n[3] })
+        })
+        .collect()
+}
 fn de_hex(t: &str) -> String {
     let b: Vec<u8> = (0..t.len() / 2).filter_map(|i| u8::from_str_radix(t.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
     String::from_utf8_lossy(&b).into_owned()
@@ -278,6 +292,7 @@ impl MotorCfg {
 static PEDIDO_ESTADO: AtomicU32 = AtomicU32::new(u32::MAX);
 static PEDIDO_MESA: AtomicBool = AtomicBool::new(false);
 static PEDIDO_SOM: AtomicU32 = AtomicU32::new(u32::MAX);
+static PEDIDO_PARADOS: Mutex<Option<Vec<RECT>>> = Mutex::new(None);
 unsafe extern "system" fn motor_msg_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_PD_ESTADO => {
@@ -290,9 +305,11 @@ unsafe extern "system" fn motor_msg_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM)
         }
         WM_COPYDATA => {
             let cd = &*(l.0 as *const COPYDATASTRUCT);
-            if cd.dwData == K_SOM && !cd.lpData.is_null() {
-                let t = String::from_utf16_lossy(std::slice::from_raw_parts(cd.lpData as *const u16, cd.cbData as usize / 2));
-                PEDIDO_SOM.store((t == "1") as u32, Ordering::Relaxed);
+            let t = if cd.lpData.is_null() { String::new() } else { String::from_utf16_lossy(std::slice::from_raw_parts(cd.lpData as *const u16, cd.cbData as usize / 2)) };
+            match cd.dwData {
+                K_SOM if !t.is_empty() => PEDIDO_SOM.store((t == "1") as u32, Ordering::Relaxed),
+                K_PARADOS => *PEDIDO_PARADOS.lock().unwrap() = Some(ler_retangulos(&t)),
+                _ => {}
             }
             LRESULT(1)
         }
@@ -369,6 +386,9 @@ pub fn motor_processo(args: &[String]) -> i32 {
         if s != u32::MAX {
             m.mudar_som(s == 1);
         }
+        if let Some(v) = PEDIDO_PARADOS.lock().unwrap().take() {
+            m.parar_monitores(v);
+        }
         if PEDIDO_MESA.swap(false, Ordering::Relaxed) {
             m.reposicionar();
         }
@@ -434,9 +454,13 @@ struct Ctrl {
     motor_wnd: HWND,
     enviado: Estado,
     pausado_desde: Option<Instant>,
+    /// os monitores parados que o motor já sabe (None = motor novo, ainda não recebeu)
+    parados: Option<Vec<RECT>>,
     pos: f64,
     timer: usize,
     timer_ms: u32,
+    /// a conferência marcada por janela_mudou
+    conferir: usize,
     heic_at: Option<Instant>,
     heic_i: Option<usize>,
     heic_gerando: bool,
@@ -460,9 +484,11 @@ fn ctrl() -> &'static mut Ctrl {
         motor_wnd: HWND::default(),
         enviado: Estado::Dormindo,
         pausado_desde: None,
+        parados: None,
         pos: 0.0,
         timer: 0,
         timer_ms: 0,
+        conferir: 0,
         heic_at: None,
         heic_i: None,
         heic_gerando: false,
@@ -632,14 +658,29 @@ fn enviar_estado(e: Estado) -> bool {
     unsafe { PostMessageW(h, WM_PD_ESTADO, WPARAM(w), LPARAM(0)).is_ok() }
 }
 fn enviar_som(som: bool) {
+    enviar_texto(K_SOM, if som { "1" } else { "0" });
+}
+/// manda um texto ao motor; false se ele ainda não tem janela ou não respondeu
+fn enviar_texto(tipo: usize, texto: &str) -> bool {
     let h = janela_motor();
     if h.0.is_null() {
+        return false;
+    }
+    let w: Vec<u16> = texto.encode_utf16().collect();
+    let cd = COPYDATASTRUCT { dwData: tipo, cbData: (w.len() * 2) as u32, lpData: w.as_ptr() as *mut _ };
+    unsafe { SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG | SMTO_NORMAL, 300, None).0 != 0 }
+}
+/// com um monitor livre o papel toca, mas para nos cobertos
+fn enviar_parados(v: Vec<RECT>, total: usize) {
+    let st = ctrl();
+    if st.parados.as_ref() == Some(&v) {
         return;
     }
-    let w: Vec<u16> = (if som { "1" } else { "0" }).encode_utf16().collect();
-    let cd = COPYDATASTRUCT { dwData: K_SOM, cbData: (w.len() * 2) as u32, lpData: w.as_ptr() as *mut _ };
-    unsafe {
-        let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG | SMTO_NORMAL, 300, None);
+    if enviar_texto(K_PARADOS, &texto_retangulos(&v)) {
+        if !v.is_empty() || st.parados.is_some() {
+            log!("papel dinâmico: parado em {} de {total} monitores (cobertos)", v.len());
+        }
+        st.parados = Some(v);
     }
 }
 /// pede para o motor sair; se ele não sair em 2 s, encerra
@@ -695,6 +736,7 @@ fn iniciar_motor() -> bool {
             st.motor_wnd = HWND::default();
             st.enviado = Estado::Tocando;
             st.pausado_desde = None;
+            st.parados = None;
             true
         }
         Err(e) => {
@@ -724,16 +766,10 @@ unsafe extern "system" fn tique_timer(_: HWND, _: u32, _: usize, _: u32) {
     tique();
 }
 /// o que o papel deve fazer agora
-fn desejado(c: &Config, falhou: bool, tipo: Option<Tipo>) -> Estado {
+fn desejado(c: &Config, falhou: bool, todos_cobertos: bool) -> Estado {
     if falhou || c.pausado || (c.pausar_economia && crate::leve::economia()) {
         Estado::Dormindo
-    } else if crate::leve::tela_apagada()
-        || (c.pausar_cobertura
-            && (crate::jogo::vidro_pausado()
-                || (!crate::revelar::active() && coberta() && (tipo != Some(Tipo::Web) || parado().is_some()))))
-    {
-        // Antes de ocultar uma página por cobertura, deixe o motor produzir o
-        // primeiro quadro parado se o papel não veio com uma prévia.
+    } else if crate::leve::tela_apagada() || (c.pausar_cobertura && crate::jogo::vidro_pausado()) || todos_cobertos {
         Estado::Pausado
     } else {
         Estado::Tocando
@@ -781,7 +817,12 @@ pub fn tique() {
         ajustar_timer(0);
         return;
     }
-    let d = desejado(&c, st.falhou, tipo);
+    let total = Motor::monitores().len();
+    let cobertos = if c.pausar_cobertura && !c.pausado && !st.falhou && !crate::revelar::active() { monitores_cobertos() } else { Vec::new() };
+    // Antes de ocultar uma página por cobertura, deixe o motor produzir o primeiro quadro parado se o papel não veio com
+    // uma prévia
+    let todos_cobertos = total > 0 && cobertos.len() == total && (tipo != Some(Tipo::Web) || parado().is_some());
+    let d = desejado(&c, st.falhou, todos_cobertos);
     if st.ultimo_desejado != Some(d) {
         log!("papel dinâmico: {}", match d {
             Estado::Tocando => "tocar",
@@ -797,8 +838,11 @@ pub fn tique() {
                 if !st.falhou {
                     iniciar_motor();
                 }
-            } else if st.enviado != Estado::Tocando && enviar_estado(Estado::Tocando) {
-                st.enviado = Estado::Tocando;
+            } else {
+                if st.enviado != Estado::Tocando && enviar_estado(Estado::Tocando) {
+                    st.enviado = Estado::Tocando;
+                }
+                enviar_parados(cobertos, total);
             }
         }
         Estado::Pausado => {
@@ -883,12 +927,27 @@ pub fn mesa_vai_aparecer() {
     }
 }
 
+/// (thread da interface) uma janela mudou de lugar ou de foco: com algum monitor parado, confere logo se ele ficou à
+/// vista, em vez de esperar o próximo tique (até 0,5 s com o papel parado aos olhos de quem fechou a janela)
+pub fn janela_mudou() {
+    unsafe extern "system" fn conferir(_: HWND, _: u32, id: usize, _: u32) {
+        let _ = KillTimer(None, id);
+        ctrl().conferir = 0;
+        tique();
+    }
+    let st = ctrl();
+    let parado = st.ultimo_desejado == Some(Estado::Pausado) || st.parados.as_ref().is_some_and(|v| !v.is_empty());
+    if parado && st.conferir == 0 {
+        st.conferir = unsafe { SetTimer(None, 0, 50, Some(conferir)) };
+    }
+}
+
 // ------------------------------------------------------------------ cobertura
-/// a mesa está coberta? Junta as janelas de cima (até a mesa) e mede quanto de cada monitor sobra à vista
-fn coberta() -> bool {
-    let mons = Motor::monitores();
+/// os monitores em que a mesa está coberta. Junta as janelas de cima (até a mesa) e mede quanto de cada um sobra à vista
+fn monitores_cobertos() -> Vec<RECT> {
+    let mut mons = Motor::monitores();
     if mons.is_empty() {
-        return false;
+        return mons;
     }
     struct Cx {
         me: u32,
@@ -898,12 +957,13 @@ fn coberta() -> bool {
     }
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
         let cx = &mut *(l.0 as *mut Cx);
+        // antes da classe: vários programas têm uma WorkerW escondida no meio da pilha, e ela não é a mesa
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return TRUE;
+        }
         let c = shell::class_name(h);
         if c == CLASSE || (!cx.teste && (c == "SequoiaMesa" || c == "Progman" || c == "WorkerW")) {
             return FALSE; // chegou na mesa: o resto está atrás dela
-        }
-        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
-            return TRUE;
         }
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
@@ -916,7 +976,7 @@ fn coberta() -> bool {
             return TRUE;
         }
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-        if ex & WS_EX_TRANSPARENT.0 != 0 || (ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_NOACTIVATE.0 != 0) {
+        if ex & WS_EX_TRANSPARENT.0 != 0 || (ex & WS_EX_LAYERED.0 != 0 && (ex & WS_EX_NOACTIVATE.0 != 0 || !opaca(h))) {
             return TRUE;
         }
         // sem a borda invisível das janelas do Windows 10/11 (a moldura estendida do DWM, quando ela vem)
@@ -936,20 +996,22 @@ fn coberta() -> bool {
     unsafe {
         let mut cx = Cx { me: GetCurrentProcessId(), teste: TESTE.lock().unwrap().is_some(), cob: CreateRectRgn(0, 0, 0, 0), tmp: CreateRectRgn(0, 0, 0, 0) };
         let _ = EnumWindows(Some(cb), LPARAM(&mut cx as *mut _ as isize));
-        let mut todas = true;
-        for m in &mons {
+        mons.retain(|m| {
             let _ = SetRectRgn(cx.tmp, m.left, m.top, m.right, m.bottom);
             CombineRgn(cx.tmp, cx.tmp, cx.cob, RGN_DIFF);
             let area_mon = ((m.right - m.left) as f64 * (m.bottom - m.top) as f64).max(1.0);
-            if area_regiao(cx.tmp) / area_mon >= COBERTA_FRACAO {
-                todas = false;
-                break;
-            }
-        }
+            area_regiao(cx.tmp) / area_mon < COBERTA_FRACAO
+        });
         let _ = DeleteObject(cx.cob);
         let _ = DeleteObject(cx.tmp);
-        todas
+        mons
     }
+}
+/// a janela em camadas não deixa ver o que está atrás? (translúcida, com cor transparente ou desenhada com alfa por pixel,
+/// como as sobreposições de tela inteira: o papel continua à vista)
+unsafe fn opaca(h: HWND) -> bool {
+    let (mut cor, mut alfa, mut modo) = (COLORREF(0), 0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    GetLayeredWindowAttributes(h, Some(&mut cor), Some(&mut alfa), Some(&mut modo)).is_ok() && !modo.contains(LWA_COLORKEY) && (!modo.contains(LWA_ALPHA) || alfa == 255)
 }
 unsafe fn area_regiao(r: HRGN) -> f64 {
     let n = GetRegionData(r, 0, None);
@@ -1129,8 +1191,8 @@ pub fn teste(caminho: &str, saida: &str) -> i32 {
     anota!("3. coberta: o controle mandou {:?}; em 1,5 s a captura recebeu {} quadros; CPU do motor {pausa_cpu:.1} ms/s", ctrl().enviado, c3 - c2);
     ok &= ctrl().enviado == Estado::Pausado && c3 - c2 <= 1;
     if tipo == Tipo::Web {
-        anota!("   página pausada: mostrando {}; quadro parado {:?}", mostrando(), parado());
-        ok &= !mostrando() && parado().is_some();
+        anota!("   página pausada no último quadro: mostrando {}; quadro parado {:?}", mostrando(), parado());
+        ok &= mostrando() && parado().is_some();
     }
     unsafe {
         let _ = DestroyWindow(cobre);
@@ -1232,5 +1294,17 @@ fn capturar(h: HWND, n: Arc<AtomicU32>, ultimo: Arc<Mutex<Option<(u32, u32, Vec<
         .ok()?;
         s.StartCapture().ok()?;
         Some((s, pool))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn covered_monitors_survive_the_trip_to_the_engine() {
+        let v = vec![RECT { left: -1080, top: -759, right: 0, bottom: 1161 }, RECT { left: 0, top: 0, right: 2560, bottom: 1440 }];
+        assert_eq!(ler_retangulos(&texto_retangulos(&v)), v);
+        assert!(ler_retangulos(&texto_retangulos(&[])).is_empty());
+        assert!(ler_retangulos("1,2,3").is_empty());
     }
 }

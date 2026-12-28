@@ -55,6 +55,24 @@ pub struct Tela {
     desenhou: bool,
     web: Option<Rc<RefCell<Option<ICoreWebView2Controller>>>>,
     web_pronta: Rc<Cell<bool>>,
+    /// este monitor está coberto: fica no último quadro (os outros continuam)
+    parada: bool,
+}
+impl Tela {
+    /// para no último quadro ou volta a se mexer (a página web recebe o pedido; o resto só deixa de ser desenhado)
+    fn parar(&mut self, parar: bool) {
+        if parar == self.parada {
+            return;
+        }
+        if let Some(web) = &self.web {
+            let Some(w) = web.borrow().clone().and_then(|c| unsafe { c.CoreWebView2() }.ok()) else { return };
+            let j = wz(if parar { "{\"z\":1}" } else { "{\"z\":0}" });
+            if unsafe { w.PostWebMessageAsJson(pc(&j)) }.is_err() {
+                return;
+            }
+        }
+        self.parada = parar;
+    }
 }
 #[derive(Default)]
 struct AvisoEstado {
@@ -100,6 +118,8 @@ pub struct Motor {
     id: String,
     pub estado: Estado,
     pub telas: Vec<Tela>,
+    /// os monitores que o Shell mandou parar
+    parados: Vec<RECT>,
     dev: Option<ID3D11Device>,
     d2d: Option<(ID2D1Factory1, ID2D1DeviceContext)>,
     video: Option<Video>,
@@ -137,6 +157,7 @@ impl Motor {
             id: String::new(),
             estado: Estado::Dormindo,
             telas: Vec::new(),
+            parados: Vec::new(),
             dev: None,
             d2d: None,
             video: None,
@@ -246,12 +267,28 @@ impl Motor {
         if self.estado != Estado::Tocando {
             return;
         }
+        self.parar_telas();
         match self.tipo() {
             Some(Tipo::Video) => self.video_passo(),
             Some(Tipo::Animada) => self.anim_passo(),
             Some(Tipo::Web) => self.web_passo(),
             Some(Tipo::App) => self.app_passo(),
             _ => {}
+        }
+    }
+    /// o Shell mandou parar em outros monitores
+    pub fn parar_monitores(&mut self, v: Vec<RECT>) {
+        self.parados = v;
+    }
+    /// cada monitor da lista para no último quadro. A janela continua na tela: o que sobra à vista (atrás da barra de
+    /// menus) não muda, e a mesa não precisa voltar a ser opaca. O programa (tipo App) é um só e segue como antes
+    fn parar_telas(&mut self) {
+        let web = self.tipo() == Some(Tipo::Web);
+        // a página precisa de um tempo para carregar, receber os ajustes (1,5 s) e dar o quadro parado
+        let cedo = web && (!self.parado_feito || self.acordou.is_none_or(|a| a.elapsed() < Duration::from_secs(3)));
+        for t in self.telas.iter_mut() {
+            let parar = self.parados.contains(&t.r) && t.na_tela && !cedo;
+            t.parar(parar);
         }
     }
     /// o que o Shell pediu (ele confere cobertura, jogo, economia e o Ajustes)
@@ -281,21 +318,15 @@ impl Motor {
         log!("papel dinâmico: pausado (a mesa está coberta, um jogo na frente ou a tela apagada)");
         self.estado = Estado::Pausado;
         self.pausado_desde = Some(Instant::now());
-        if self.tipo() == Some(Tipo::Web) {
-            // A mesa volta a mostrar a imagem deste papel antes de esconder a página.
-            mostrar(false);
-        }
         if let Some(v) = &self.video {
             unsafe {
                 let _ = v.eng.Pause();
             }
         }
-        for t in &self.telas {
-            if let Some(c) = t.web.as_ref().and_then(|w| w.borrow().clone()) {
-                unsafe {
-                    let _ = c.SetIsVisible(false); // a página escondida para os timers e o requestAnimationFrame
-                }
-            }
+        // a página para no último quadro e continua na tela. Escondida (SetIsVisible) ela ficava preta, e a troca pelo
+        // quadro parado da mesa aparecia como um pulo na volta
+        for t in self.telas.iter_mut().filter(|t| t.web.is_some()) {
+            t.parar(true);
         }
     }
     fn retomar(&mut self) {
@@ -311,18 +342,7 @@ impl Motor {
                 let _ = v.eng.Play();
             }
         }
-        for t in &self.telas {
-            if let Some(c) = t.web.as_ref().and_then(|w| w.borrow().clone()) {
-                unsafe {
-                    let _ = c.SetIsVisible(true);
-                }
-            }
-        }
-        if self.tipo() == Some(Tipo::Web) && !self.telas.is_empty() && self.telas.iter().all(|t| t.na_tela) {
-            // Reabra a transparência da mesa depois da superfície do WebView voltar.
-            unsafe { let _ = DwmFlush(); }
-            mostrar(true);
-        }
+        // as telas à vista voltam no próximo passo (parar_telas)
         self.anim_prox = Instant::now();
     }
 
@@ -386,7 +406,7 @@ impl Motor {
             unsafe {
                 SetWindowLongPtrW(h, GWLP_USERDATA, mesa.0 as isize);
             }
-            self.telas.push(Tela { h, r, mesa, sc: None, alvo: None, tam: (0, 0), na_tela: false, desenhou: false, web: None, web_pronta: Rc::new(Cell::new(false)) });
+            self.telas.push(Tela { h, r, mesa, sc: None, alvo: None, tam: (0, 0), na_tela: false, desenhou: false, web: None, web_pronta: Rc::new(Cell::new(false)), parada: false });
         }
         avisar_janelas(self.telas.iter().map(|t| t.h.0 as isize).collect());
     }
@@ -776,6 +796,10 @@ impl Motor {
             let eng = v.eng.clone();
             let mut guardar: Option<(u32, u32, Vec<u32>)> = None;
             for i in 0..self.telas.len() {
+                // a primeira ainda dá o quadro parado, mesmo coberta
+                if self.telas[i].parada && (i != 0 || self.parado_feito) {
+                    continue;
+                }
                 let Some(sc) = self.telas[i].sc.clone() else { continue };
                 let r = self.telas[i].r;
                 let (n, (sw, sh)) = cobrir(nat.0, nat.1, (r.right - r.left) as u32, (r.bottom - r.top) as u32);
@@ -855,6 +879,9 @@ impl Motor {
             let parado = (!self.parado_feito).then(|| px.to_vec());
             for i in 0..self.telas.len() {
                 let t = &mut self.telas[i];
+                if t.parada {
+                    continue;
+                }
                 let Some(sc) = t.sc.clone() else { continue };
                 if t.alvo.is_none() {
                     let Ok(sf) = sc.GetBuffer::<IDXGISurface>(0) else { continue };
@@ -1113,7 +1140,7 @@ impl Motor {
         }
         let j = format!("{{\"a\":[{}]}}", v.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(","));
         let jw = wz(&j);
-        for t in &self.telas {
+        for t in self.telas.iter().filter(|t| !t.parada) {
             if let Some(c) = t.web.as_ref().and_then(|w| w.borrow().clone()) {
                 unsafe {
                     if let Ok(w) = c.CoreWebView2() {
@@ -1176,6 +1203,10 @@ impl Motor {
                 self.mouse = None;
                 return;
             }
+        }
+        if self.telas[i].parada {
+            self.mouse = None;
+            return;
         }
         let Some(&alvo) = self.mouse_alvos.get(i) else { return };
         if alvo.0.is_null() {
@@ -1350,10 +1381,53 @@ const SHIM_WEB: &str = r#"(function(){
     for (const f of ouvintes) { try { f(a); } catch(e){} }
     if (typeof window.livelyAudioListener === 'function') { try { window.livelyAudioListener(a); } catch(e){} }
   }
+  // o monitor desta página está coberto: requestAnimationFrame, animações CSS, vídeos e o relógio da página param no
+  // último quadro. Sem parar o relógio, a volta pulava para onde a animação estaria se não tivesse parado
+  const raf = window.requestAnimationFrame.bind(window), caf = window.cancelAnimationFrame.bind(window), agora = performance.now.bind(performance);
+  const fila = new Map(), pedidos = new Map();
+  let parada = false, desde = 0, atraso = 0, id = 0, presas = [], videos = [];
+  performance.now = function(){ return (parada ? desde : agora()) - atraso; };
+  function pedir(i){
+    pedidos.set(i, raf(function(t){
+      pedidos.delete(i);
+      if (parada) return;
+      const f = fila.get(i);
+      fila.delete(i);
+      f(t - atraso);
+    }));
+  }
+  window.requestAnimationFrame = function(f){
+    fila.set(++id, f);
+    if (!parada) pedir(id);
+    return id;
+  };
+  window.cancelAnimationFrame = function(i){
+    fila.delete(i);
+    if (pedidos.has(i)) { caf(pedidos.get(i)); pedidos.delete(i); }
+  };
+  function parar(p){
+    if (p === parada) return;
+    if (p) {
+      desde = agora();
+      parada = true;
+      presas = document.getAnimations ? document.getAnimations().filter(function(a){ return a.playState === 'running'; }) : [];
+      videos = Array.from(document.querySelectorAll('video')).filter(function(v){ return !v.paused; });
+      for (const a of presas) { try { a.pause(); } catch(e){} }
+      for (const v of videos) v.pause();
+      return;
+    }
+    atraso += agora() - desde;
+    parada = false;
+    for (const a of presas) { try { a.play(); } catch(e){} }
+    for (const v of videos) { const r = v.play(); if (r) r.catch(nada); }
+    presas = []; videos = [];
+    for (const i of fila.keys()) if (!pedidos.has(i)) pedir(i);
+  }
   if (window.chrome && window.chrome.webview) window.chrome.webview.addEventListener('message', function(e){
     const d = e.data || {};
     if (d.p) { props(d.p); setTimeout(function(){ props(d.p); }, 1500); }
     if (d.a) som(d.a);
+    if (d.z !== undefined) parar(!!d.z);
   });
 })();"#;
 
