@@ -134,41 +134,147 @@ pub fn set_hdr(on: bool) -> bool {
 
 // ---- Night Shift (Luz noturna do Windows)
 pub const NL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate";
-pub fn luz_noturna() -> Option<bool> {
-    let d = wc::binary(HKEY_CURRENT_USER, NL_KEY, "Data")?;
-    if d.len() < 24 || d[0] != 0x43 || d[1] != 0x42 {
+/// o blob do CloudStore: cabeçalho, o carimbo em segundos (bytes 10 a 14, varint), o tamanho do bloco interno (byte 18)
+/// e o bloco: 43 42 01 00, "10 00" só quando está ligada, "D0 0A 02" depois de alguém mudar à mão, "C6 14" + a hora
+/// (FILETIME, varint de 9 bytes) e 00. Devolve se está ligada e onde começa a hora
+fn nl_ler(d: &[u8]) -> Option<(bool, usize)> {
+    if d.len() < 23 || d[..2] != [0x43, 0x42] || d[9] != 0x06 || d[15..18] != [0x2A, 0x2B, 0x0E] || d[19..23] != [0x43, 0x42, 1, 0] {
         return None;
     }
-    Some(d[18] == 0x15)
+    let ligada = d[23..].starts_with(&[0x10, 0x00]);
+    let mut p = if ligada { 25 } else { 23 };
+    if d[p..].starts_with(&[0xD0, 0x0A, 0x02]) {
+        p += 3;
+    }
+    (d[p..].starts_with(&[0xC6, 0x14]) && d.len() > p + 11 && 19 + d[18] as usize == p + 12).then_some((ligada, p + 2))
 }
-/// o mesmo que o Configurações grava: o tamanho do bloco interno (byte 18) passa de 0x13 para 0x15 com o campo
-/// "10 00" no índice 23, e o carimbo de hora (bytes 10 a 14, varint de 5 bytes) muda para o Windows reler
+fn varint(mut v: u64, saida: &mut [u8]) {
+    let fim = saida.len() - 1;
+    for (k, b) in saida.iter_mut().enumerate() {
+        *b = (v & 0x7F) as u8 | if k < fim { 0x80 } else { 0 };
+        v >>= 7;
+    }
+}
+/// O Windows ignora um carimbo que não seja maior que o anterior: duas mudanças no mesmo segundo fazem ele andar 1
+fn nl_carimbar(d: &mut [u8], agora: std::time::Duration) {
+    let antes = d[10..15].iter().rev().fold(0u64, |t, b| t << 7 | (b & 0x7F) as u64);
+    varint(agora.as_secs().max(antes + 1), &mut d[10..15]);
+}
+/// o que o Configurações grava ao ligar ou desligar à mão
+fn nl_mudar(d: &[u8], on: bool, agora: std::time::Duration) -> Option<Vec<u8>> {
+    let (_, hora) = nl_ler(d)?;
+    let mut n = d[..23].to_vec();
+    nl_carimbar(&mut n, agora);
+    n.extend_from_slice(if on { &[0x10, 0x00, 0xD0, 0x0A, 0x02, 0xC6, 0x14] } else { &[0xD0, 0x0A, 0x02, 0xC6, 0x14] });
+    let mut ft = [0u8; 9];
+    varint(agora.as_nanos() as u64 / 100 + 116_444_736_000_000_000, &mut ft);
+    n.extend_from_slice(&ft);
+    n[18] = (n.len() + 1 - 19) as u8;
+    n.extend_from_slice(&d[hora + 9..]);
+    Some(n)
+}
+pub fn luz_noturna() -> Option<bool> {
+    nl_ler(&wc::binary(HKEY_CURRENT_USER, NL_KEY, "Data")?).map(|x| x.0)
+}
 pub fn set_luz_noturna(on: bool) -> bool {
-    let Some(mut d) = wc::binary(HKEY_CURRENT_USER, NL_KEY, "Data") else { return false };
-    if d.len() < 24 || d[0] != 0x43 || d[1] != 0x42 || (d[18] != 0x13 && d[18] != 0x15) {
-        return false;
-    }
-    let ligada = d[18] == 0x15;
-    if on && !ligada {
-        d[18] = 0x15;
-        d.splice(23..23, [0x10u8, 0x00]);
-    } else if !on && ligada {
-        if d[23] != 0x10 || d[24] != 0x00 {
-            return false;
+    let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let novo = wc::binary(HKEY_CURRENT_USER, NL_KEY, "Data").and_then(|d| nl_mudar(&d, on, agora));
+    novo.is_some_and(|d| wc::set_binary(HKEY_CURRENT_USER, NL_KEY, "Data", &d))
+}
+
+/// a temperatura de cor fica em outro valor do CloudStore, no campo 0x28 (int16 em zigue-zague, em kelvins)
+const NL_AJUSTES: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.settings\\windows.data.bluelightreduction.settings";
+/// passa por um campo do Bond compacto a partir de p: (número, tipo, onde começa o valor, onde o campo acaba)
+fn bond_campo(d: &[u8], p: usize) -> Option<(u16, u8, usize, usize)> {
+    let b = *d.get(p)?;
+    let (id, v) = match b >> 5 {
+        6 => (*d.get(p + 1)? as u16, p + 2),
+        7 => (u16::from_le_bytes([*d.get(p + 1)?, *d.get(p + 2)?]), p + 3),
+        n => (n as u16, p + 1),
+    };
+    let mut q = v;
+    match b & 0x1F {
+        2 | 3 | 14 => q += 1,
+        4..=6 | 15..=17 => {
+            while *d.get(q)? & 0x80 != 0 {
+                q += 1;
+            }
+            q += 1;
         }
-        d[18] = 0x13;
-        d.drain(23..25);
-    }
-    // carimbo: segundos desde 1970 em varint (7 bits por byte, o último sem o bit alto), 5 bytes
-    if d[9] == 0x06 {
-        let mut t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|x| x.as_secs()).unwrap_or(0);
-        for k in 0..5 {
-            let b = (t & 0x7F) as u8;
-            t >>= 7;
-            d[10 + k] = if k < 4 { b | 0x80 } else { b };
+        10 => {
+            while *d.get(q)? != 0 {
+                q = bond_campo(d, q)?.3;
+            }
+            q += 1;
         }
+        _ => return None,
     }
-    wc::set_binary(HKEY_CURRENT_USER, NL_KEY, "Data", &d)
+    (q <= d.len()).then_some((id, b & 0x1F, v, q))
+}
+/// o lugar do campo da temperatura (vazio quando o Windows ainda não gravou um: ele usa 48%) e a intensidade, 0 a 100
+fn nl_intensidade(d: &[u8]) -> Option<(std::ops::Range<usize>, i32)> {
+    if d.len() < 24 || d[..2] != [0x43, 0x42] || d[9] != 0x06 || d[15..18] != [0x2A, 0x2B, 0x0E] || d[18] & 0x80 != 0 || d[19..23] != [0x43, 0x42, 1, 0] {
+        return None;
+    }
+    let d = d.get(..19 + d[18] as usize)?;
+    let mut p = 23;
+    while *d.get(p)? != 0 {
+        let (id, tipo, v, fim) = bond_campo(d, p)?;
+        if id == 0x28 {
+            let z = d[v..fim].iter().rev().fold(0i32, |t, b| t << 7 | (b & 0x7F) as i32);
+            return (tipo == 15 && fim - v <= 3).then(|| (p..fim, ((6500 - z / 2) as f32 / 53.0).round().clamp(0.0, 100.0) as i32));
+        }
+        if id > 0x28 {
+            break;
+        }
+        p = fim;
+    }
+    Some((p..p, 48))
+}
+/// 0% são 6500 K e 100%, 1200 K, como o controle do Configurações
+fn nl_mudar_intensidade(d: &[u8], v: i32, agora: std::time::Duration) -> Option<Vec<u8>> {
+    let (campo, _) = nl_intensidade(d)?;
+    let mut novo = [0xCF, 0x28, 0, 0];
+    varint((6500 - 53 * v.clamp(0, 100)) as u64 * 2, &mut novo[2..]);
+    let mut n = d.to_vec();
+    n[18] = u8::try_from(n[18] as usize + novo.len() - campo.len()).ok().filter(|t| t & 0x80 == 0)?;
+    n.splice(campo, novo);
+    nl_carimbar(&mut n, agora);
+    Some(n)
+}
+/// o que falta gravar enquanto o controle é arrastado
+static NL_QUER: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+fn intensidade() -> Option<i32> {
+    let quer = *NL_QUER.lock().unwrap();
+    quer.or_else(|| Some(nl_intensidade(&wc::binary(HKEY_CURRENT_USER, NL_AJUSTES, "Data")?)?.1))
+}
+/// a tela acompanha o arrasto, mas com no máximo 10 gravações por segundo, fora da thread da interface
+fn set_intensidade(v: i32) {
+    if NL_QUER.lock().unwrap().replace(v).is_some() {
+        return; // a thread em curso pega o valor novo
+    }
+    std::thread::spawn(|| {
+        let mut feito = None;
+        loop {
+            let v = {
+                let mut quer = NL_QUER.lock().unwrap();
+                if *quer == feito {
+                    *quer = None;
+                    return;
+                }
+                feito = *quer;
+                quer.unwrap_or(48)
+            };
+            let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            let atual = wc::binary(HKEY_CURRENT_USER, NL_AJUSTES, "Data");
+            if atual.as_deref().and_then(nl_intensidade).is_some_and(|x| x.0.is_empty() || x.1 != v) {
+                if let Some(n) = atual.and_then(|d| nl_mudar_intensidade(&d, v, agora)) {
+                    wc::set_binary(HKEY_CURRENT_USER, NL_AJUSTES, "Data", &n);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
 }
 
 // ---- rotação
@@ -276,9 +382,11 @@ fn linhas_com(com_popup: bool) -> Vec<Group> {
     }
     if luz_noturna().is_some() {
         cor.push(toggle("Night Shift", || luz_noturna().unwrap_or(false), |on| {
-            set_luz_noturna(on);
-            rebuild();
+            set_luz_noturna(on); // o clique já refaz a página
         }, "Cores mais quentes na tela para diminuir a luz azul à noite."));
+        if luz_noturna() == Some(true) && intensidade().is_some() {
+            cor.push(slider("Temperatura de cor", 0.0, 100.0, || intensidade().unwrap_or(48) as f32, |v| set_intensidade(v.round() as i32), "Menos quente", "Mais quente"));
+        }
         cor.push(wc::so_windows("Agendar e intensidade do Night Shift", "ms-settings:nightlight", ""));
     }
     if !cor.is_empty() {
@@ -376,4 +484,82 @@ pub fn graficos() -> Page {
     p.groups.push(gr);
     p.groups.push(g0(vec![wc::so_windows("HDR automático e jogos em janela", "ms-settings:display-advancedgraphics", "Otimizações para jogos em janela, HDR automático e a placa padrão")]));
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn blob(campos: &[u8]) -> Vec<u8> {
+        let mut d = vec![0x43, 0x42, 1, 0, 0x0A, 2, 1, 0, 0x2A, 6, 0xE9, 0x98, 0xC9, 0xD9, 6, 0x2A, 0x2B, 0x0E, 0, 0x43, 0x42, 1, 0];
+        d.extend_from_slice(campos);
+        d.extend_from_slice(&[0xC6, 0x14, 0x90, 0xE4, 0xD8, 0xAE, 0x94, 0xD8, 0xE5, 0xEE, 1, 0]);
+        d[18] = (d.len() - 19) as u8;
+        d.extend_from_slice(&[0, 0, 0]);
+        d
+    }
+
+    #[test]
+    fn night_shift_lido_e_mudado_em_todas_as_formas() {
+        let formas: [(&[u8], bool); 4] = [(&[], false), (&[0xD0, 0x0A, 2], false), (&[0x10, 0], true), (&[0x10, 0, 0xD0, 0x0A, 2], true)];
+        for (campos, ligada) in formas {
+            let d = blob(campos);
+            assert_eq!(nl_ler(&d).map(|x| x.0), Some(ligada));
+            for on in [true, false] {
+                let n = nl_mudar(&d, on, Duration::from_secs(1_798_458_500)).unwrap();
+                assert_eq!(nl_ler(&n).map(|x| x.0), Some(on));
+                // os mesmos campos que o Configurações do Windows grava
+                assert_eq!(n[18], if on { 0x15 } else { 0x13 });
+                assert_eq!(n.len(), if on { 43 } else { 41 });
+            }
+            assert!((0..d.len() - 3).all(|k| nl_ler(&d[..k]).is_none()));
+        }
+        assert!(nl_ler(&blob(&[0xCA, 0x14, 0])).is_none());
+    }
+
+    #[test]
+    fn night_shift_no_mesmo_segundo_o_carimbo_sempre_cresce() {
+        let carimbo = |d: &[u8]| d[10..15].iter().rev().fold(0u64, |t, b| t << 7 | (b & 0x7F) as u64);
+        let mut d = blob(&[]);
+        let agora = Duration::from_secs(carimbo(&d));
+        for k in 0..200 {
+            let n = nl_mudar(&d, k % 2 == 0, agora).unwrap();
+            assert_eq!(carimbo(&n), carimbo(&d) + 1);
+            d = n;
+        }
+    }
+
+    fn blob_ajustes(campos: &[u8]) -> Vec<u8> {
+        let mut d = vec![0x43, 0x42, 1, 0, 0x0A, 2, 1, 0, 0x2A, 6, 0xDA, 0x9F, 0xC9, 0xD9, 6, 0x2A, 0x2B, 0x0E, 0, 0x43, 0x42, 1, 0];
+        d.extend_from_slice(campos);
+        d.push(0);
+        d[18] = (d.len() - 19) as u8;
+        d.extend_from_slice(&[0, 0, 0]);
+        d
+    }
+
+    #[test]
+    fn night_shift_intensidade_igual_a_do_windows() {
+        let horas = [0xCA, 0x14, 0x0E, 0x15, 0, 0xCA, 0x1E, 0x0E, 7, 0];
+        let resto = [0xCA, 0x32, 0, 0xCA, 0x3C, 0];
+        let com = |k: &[u8]| blob_ajustes(&[&horas[..], k, &resto[..]].concat());
+        let agora = Duration::from_secs(1_798_459_500);
+        // gravados pelo próprio Configurações do Windows
+        for (v, a, b) in [(0, 0xC8, 0x65), (1, 0xDE, 0x64), (25, 0xEE, 0x50), (39, 0xA2, 0x45), (50, 0x94, 0x3C), (75, 0xBA, 0x27), (99, 0xCA, 0x13), (100, 0xE0, 0x12)] {
+            let d = com(&[0xCF, 0x28, a, b]);
+            assert_eq!(nl_intensidade(&d).map(|x| x.1), Some(v));
+            // com o campo e sem ele, sai o mesmo bloco
+            for de in [com(&[0xCF, 0x28, 0xC8, 0x65]), com(&[])] {
+                assert_eq!(nl_mudar_intensidade(&de, v, agora).unwrap()[15..], d[15..]);
+            }
+        }
+        assert_eq!(nl_intensidade(&com(&[])).map(|x| x.1), Some(48));
+        assert!((0..=100).all(|v| nl_intensidade(&nl_mudar_intensidade(&com(&[]), v, agora).unwrap()).unwrap().1 == v));
+        // campos antes dele (agendamento ligado) ficam; um bloco cortado ou desconhecido não é tocado
+        let ligado = blob_ajustes(&[&[2, 1, 0xC2, 0x0A, 1][..], &horas, &[0xCF, 0x28, 0xA2, 0x45], &resto].concat());
+        assert_eq!(nl_mudar_intensidade(&ligado, 39, agora).unwrap()[15..], ligado[15..]);
+        assert!((0..ligado.len() - 3).all(|k| nl_intensidade(&ligado[..k]).is_none()));
+        assert!(nl_intensidade(&blob_ajustes(&[0xC9, 0x0A, 1, 0x41])).is_none());
+    }
 }
