@@ -1656,6 +1656,7 @@
 { L"Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.", L"Kliknij Otwórz ponownie, aby ponownie otworzyć aplikację. Kliknij Zgłoś, aby zobaczyć szczegóły." },
 { L"Reabrir", L"Otwórz ponownie" },
 { L"Relatar…", L"Zgłoś…" },
+{ L"O Windows não criou um relatório para esta falha.", L"System Windows nie utworzył raportu dla tej awarii." },
 { L"Ocultar Detalhes", L"Ukryj szczegóły" },
 { L"Mostrar Detalhes", L"Pokaż szczegóły" },
 { L"Windows Hello ou Digite a Senha|Windows Hello or Enter Password", L"Windows Hello lub wprowadź hasło" },

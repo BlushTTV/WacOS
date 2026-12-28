@@ -1566,6 +1566,7 @@
 { L"Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.", L"アプリケーションをもう一度開くには“再度開く”をクリックしてください。詳細を見るには“レポート”をクリックしてください。" },
 { L"Reabrir", L"再度開く" },
 { L"Relatar…", L"レポート…" },
+{ L"O Windows não criou um relatório para esta falha.", L"Windowsはこのクラッシュのレポートを作成しませんでした。" },
 { L"Ocultar Detalhes", L"詳細を隠す" },
 { L"Mostrar Detalhes", L"詳細を表示" },
 { L"Aplicar a Todos", L"すべてに適用" },

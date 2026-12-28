@@ -1656,6 +1656,7 @@
 { L"Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.", L"Fai clic su Riapri per aprire di nuovo l’applicazione. Fai clic su Segnala per vedere i dettagli." },
 { L"Reabrir", L"Riapri" },
 { L"Relatar…", L"Segnala…" },
+{ L"O Windows não criou um relatório para esta falha.", L"Windows non ha creato un resoconto per questo arresto anomalo." },
 { L"Ocultar Detalhes", L"Nascondi dettagli" },
 { L"Mostrar Detalhes", L"Mostra dettagli" },
 { L"Windows Hello ou Digite a Senha|Windows Hello or Enter Password", L"Windows Hello o inserisci la password" },

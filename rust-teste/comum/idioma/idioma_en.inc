@@ -1443,6 +1443,7 @@
 { L"Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.", L"Click Reopen to open the application again. Click Report to see the details." },
 { L"Reabrir", L"Reopen" },
 { L"Relatar…", L"Report…" },
+{ L"O Windows não criou um relatório para esta falha.", L"Windows did not create a report for this crash." },
 { L"Apps que fecham inesperadamente", L"Apps that quit unexpectedly" },
 { L"O alerta do Mac no lugar do \"parou de funcionar\" do Windows", L"The Mac alert instead of Windows' \"has stopped working\"" },
 { L"Esconder as telas do Windows", L"Hide Windows screens" },

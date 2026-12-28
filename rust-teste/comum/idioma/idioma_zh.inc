@@ -1789,6 +1789,7 @@
 { L"Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.", L"点按“重新打开”以再次打开该应用程序。点按“报告”以查看详细信息。" },
 { L"Reabrir", L"重新打开" },
 { L"Relatar…", L"报告…" },
+{ L"O Windows não criou um relatório para esta falha.", L"Windows 没有为此次崩溃创建报告。" },
 { L"Ocultar Detalhes", L"隐藏详细信息" },
 { L"Mostrar Detalhes", L"显示详细信息" },
 { L"Windows Hello ou Digite a Senha|Windows Hello or Enter Password", L"Windows Hello 或输入密码" },

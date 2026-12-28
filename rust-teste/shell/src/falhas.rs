@@ -6,7 +6,7 @@
 //! WerFault novo e acha o processo que caiu (ainda vivo enquanto o WerFault o examina). Só programas com
 //! janela visível (um serviço ou um ajudante de fundo que cai não incomoda ninguém, como no Mac). O alerta do Mac
 //! (alertas::escolher) tem Reabrir (o botão azul: abre o .exe de novo), Ignorar e Relatar… (o relatório do Windows,
-//! Report.wer, no nosso TextEdit; sem ele, nada).
+//! Report.wer, no nosso TextEdit; sem ele, um aviso).
 //! Reserva: o evento 1000 ("Application Error") do log Aplicativo, por assinatura (EvtSubscribe, só com o ajuste
 //! ligado). Pega a falha quando o WerFault não roda ou some antes da volta da lista; aí o processo já morreu, então
 //! vale o .exe de interface gráfica (subsistema do PE = 2) no lugar da janela visível. O mesmo pid só é visto uma vez
@@ -14,7 +14,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
@@ -103,31 +103,72 @@ fn pids_novos(antes: &[u32], agora: &[u32]) -> Vec<u32> {
 fn e_werfault(exe: &str) -> bool {
     exe.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case("WerFault.exe"))
 }
-/// o Report.wer mais novo deste .exe (o Windows o grava em ReportQueue ou ReportArchive alguns segundos depois)
-fn relatorio(exe: &str) -> Option<std::path::PathBuf> {
-    let nome = exe.rsplit(['\\', '/']).next()?.to_lowercase();
-    let base = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").ok()?).join("Microsoft\\Windows\\WER");
-    let mut melhor: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-    for sub in ["ReportQueue", "ReportArchive"] {
-        let Ok(rd) = std::fs::read_dir(base.join(sub)) else { continue };
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().to_lowercase();
-            if !n.starts_with(&format!("appcrash_{nome}")) {
-                continue;
-            }
+/// how long "Report…" waits for the report: Windows writes it about 3 s after the crash, and the alert is on screen before
+const ESPERA_RELATORIO: std::time::Duration = std::time::Duration::from_secs(10);
+/// the text of a Report.wer (UTF-16 with BOM)
+fn texto_do_wer(b: &[u8]) -> Option<String> {
+    let b = b.strip_prefix(&[0xFF, 0xFE])?;
+    Some(String::from_utf16_lossy(&b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()))
+}
+/// true when the report is about this .exe. Asked to the report itself: the name of its folder is cut at 16 characters
+/// and has the package, not the .exe, for a Store app
+fn relatorio_e_de(texto: &str, exe: &str) -> bool {
+    texto.lines().find_map(|l| l.strip_prefix("AppPath=")).is_some_and(|p| p.trim().to_lowercase() == exe.to_lowercase())
+}
+/// without the line of Windows' internal feature flags: tens of thousands of digits above everything that matters
+fn relatorio_legivel(texto: &str) -> String {
+    texto.lines().filter(|l| !l.starts_with("FeatureStaging=")).flat_map(|l| [l, "\r\n"]).collect()
+}
+/// where Windows keeps the reports: the folder of the user and the one of the PC (most of them end up in this one)
+fn pastas_de_relatorios() -> Vec<std::path::PathBuf> {
+    ["LOCALAPPDATA", "ProgramData"].iter().filter_map(std::env::var_os).map(|d| std::path::PathBuf::from(d).join("Microsoft\\Windows\\WER")).collect()
+}
+/// the text of the newest crash report of this .exe written since `desde`
+fn relatorio(pastas: &[std::path::PathBuf], exe: &str, desde: SystemTime) -> Option<String> {
+    let mut achados: Vec<(SystemTime, std::path::PathBuf)> = Vec::new();
+    for sub in pastas.iter().flat_map(|p| [p.join("ReportQueue"), p.join("ReportArchive")]) {
+        let Ok(rd) = std::fs::read_dir(sub) else { continue };
+        for e in rd.flatten().filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with("appcrash_")) {
             let wer = e.path().join("Report.wer");
             let Ok(t) = std::fs::metadata(&wer).and_then(|m| m.modified()) else { continue };
-            if melhor.as_ref().map_or(true, |m| t > m.0) {
-                melhor = Some((t, wer));
+            if t >= desde {
+                achados.push((t, wer));
             }
         }
     }
-    melhor.map(|m| m.1)
+    achados.sort_by(|a, b| b.0.cmp(&a.0));
+    achados.iter().filter_map(|(_, p)| texto_do_wer(&std::fs::read(p).ok()?)).find(|t| relatorio_e_de(t, exe))
 }
-fn alerta(exe: String, nome: String) {
+/// "Report…": opens the report in our TextEdit as soon as Windows has written it; without one, says so
+fn relatar(exe: String, nome: String, desde: SystemTime) {
+    std::thread::spawn(move || {
+        let ate = Instant::now() + ESPERA_RELATORIO;
+        let texto = loop {
+            let t = relatorio(&pastas_de_relatorios(), &exe, desde);
+            if t.is_some() || Instant::now() >= ate {
+                break t;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        };
+        let base = exe.rsplit(['\\', '/']).next().unwrap_or("");
+        let arq = std::env::temp_dir().join(format!("{base} - Report.txt"));
+        let pronto = texto.is_some_and(|t| std::fs::write(&arq, format!("\u{feff}{}", relatorio_legivel(&t))).is_ok());
+        shell::na_interface(Box::new(move || {
+            if pronto {
+                shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), nomes::EXE_TEXTEDIT), &format!("\"{}\"", arq.display()), "", SW_SHOWNORMAL);
+                return;
+            }
+            log!("falhas: sem relatório do Windows para {exe}");
+            if !alertas::aberto() {
+                alertas::informar(&tr("{app} fechou inesperadamente.").replace("{app}", &nome), &tr("O Windows não criou um relatório para esta falha."), &exe);
+            }
+        }));
+    });
+}
+fn alerta(exe: String, nome: String, desde: SystemTime) {
     let titulo = tr("{app} fechou inesperadamente.").replace("{app}", &nome);
     let texto = tr("Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.");
-    let exe2 = exe.clone();
+    let (exe2, nome2) = (exe.clone(), nome.clone());
     let ok = alertas::escolher(
         &titulo,
         &texto,
@@ -139,10 +180,7 @@ fn alerta(exe: String, nome: String) {
                 log!("falhas: reabrindo {exe2}");
                 shell::abrir(Some("open"), &exe2, "", "", SW_SHOWNORMAL);
             }
-            2 => match relatorio(&exe2) {
-                Some(p) => shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), nomes::EXE_TEXTEDIT), &format!("\"{}\"", p.display()), "", SW_SHOWNORMAL),
-                None => log!("falhas: sem relatório do Windows para {exe2}"),
-            },
+            2 => relatar(exe2, nome2, desde),
             _ => {}
         }),
         &exe,
@@ -198,7 +236,9 @@ fn avisa(exe: String, origem: &str) {
     }
     let nome = apps::exe_name(&exe);
     log!("falhas: {nome} ({exe}) caiu ({origem}); alerta do Mac");
-    shell::na_interface(Box::new(move || alerta(exe, nome)));
+    // a margin: the WerFault is only seen on the next round of the list
+    let desde = SystemTime::now() - std::time::Duration::from_secs(5);
+    shell::na_interface(Box::new(move || alerta(exe, nome, desde)));
 }
 
 // ---------------------------------------------------------------- reserva: o evento 1000 do log Aplicativo
@@ -302,7 +342,34 @@ pub fn sync() {
 
 #[cfg(test)]
 mod testes {
-    use super::{dado_do_evento, e_werfault, pid_da_falha, pid_do_evento, pids_novos, wacos_fora_da_instalacao};
+    use super::{dado_do_evento, e_werfault, pid_da_falha, pid_do_evento, pids_novos, relatorio, relatorio_legivel, wacos_fora_da_instalacao};
+
+    /// the report is found by the path inside it, in any of the folders, and never one of before the crash
+    #[test]
+    fn acha_o_relatorio_da_falha() {
+        use std::time::{Duration, SystemTime};
+        let raiz = std::env::temp_dir().join(format!("wacos-wer-{}", std::process::id()));
+        let (usuario, pc) = (raiz.join("usuario"), raiz.join("pc"));
+        let grava = |pasta: &std::path::Path, nome: &str, exe: &str, id: &str| {
+            let d = pasta.join("ReportArchive").join(nome);
+            std::fs::create_dir_all(&d).unwrap();
+            let t = format!("\u{feff}Version=1\r\nFeatureStaging=1;2;3\r\nId={id}\r\nAppPath={exe}\r\n");
+            std::fs::write(d.join("Report.wer"), t.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>()).unwrap();
+        };
+        let longo = "C:\\Apps\\Um programa de nome comprido.exe";
+        grava(&pc, "AppCrash_Um programa de n_1", longo, "certo");
+        grava(&pc, "AppCrash_Um programa de n_2", "C:\\Apps\\Um programa de nome diferente.exe", "outro");
+        grava(&usuario, "AppCrash_loja.App_3", "C:\\Loja\\App.exe", "loja");
+        let pastas = [usuario, pc];
+        let antes = SystemTime::now() - Duration::from_secs(60);
+        let achado = relatorio(&pastas, &longo.to_uppercase(), antes).unwrap();
+        assert!(achado.contains("Id=certo"));
+        assert_eq!(relatorio_legivel(&achado), format!("Version=1\r\nId=certo\r\nAppPath={longo}\r\n"));
+        assert!(relatorio(&pastas, "C:\\Loja\\App.exe", antes).is_some());
+        assert!(relatorio(&pastas, "C:\\Apps\\nada.exe", antes).is_none());
+        assert!(relatorio(&pastas, longo, SystemTime::now() + Duration::from_secs(60)).is_none());
+        let _ = std::fs::remove_dir_all(raiz);
+    }
 
     #[test]
     fn build_de_teste_do_wacos() {

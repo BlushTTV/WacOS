@@ -3112,6 +3112,7 @@
 { L"Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.", L"Kliknutím na Znovu otvoriť aplikáciu znova otvoríte. Kliknutím na Nahlásiť zobrazíte podrobnosti." },
 { L"Reabrir", L"Znovu otvoriť" },
 { L"Relatar…", L"Nahlásiť…" },
+{ L"O Windows não criou um relatório para esta falha.", L"Systém Windows pre toto zlyhanie nevytvoril hlásenie." },
 { L"Apps que fecham inesperadamente", L"Neočakávane ukončené aplikácie" },
 { L"O alerta do Mac no lugar do \"parou de funcionar\" do Windows", L"Upozornenie Macu namiesto hlásenia Windows „prestal pracovať“" },
 { L"Esconder as telas do Windows", L"Skryť obrazovky Windows" },

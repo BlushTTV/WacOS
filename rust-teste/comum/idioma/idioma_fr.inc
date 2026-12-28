@@ -1656,6 +1656,7 @@
 { L"Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.", L"Cliquez sur Rouvrir pour ouvrir à nouveau l’application. Cliquez sur Signaler pour voir les détails." },
 { L"Reabrir", L"Rouvrir" },
 { L"Relatar…", L"Signaler…" },
+{ L"O Windows não criou um relatório para esta falha.", L"Windows n’a pas créé de rapport pour ce plantage." },
 { L"Ocultar Detalhes", L"Masquer les détails" },
 { L"Mostrar Detalhes", L"Afficher les détails" },
 { L"Windows Hello ou Digite a Senha|Windows Hello or Enter Password", L"Windows Hello ou saisissez le mot de passe" },

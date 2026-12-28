@@ -1656,6 +1656,7 @@
 { L"Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.", L"응용 프로그램을 다시 열려면 다시 열기를 클릭하십시오. 세부사항을 보려면 보고를 클릭하십시오." },
 { L"Reabrir", L"다시 열기" },
 { L"Relatar…", L"보고…" },
+{ L"O Windows não criou um relatório para esta falha.", L"Windows가 이 충돌에 대한 보고서를 생성하지 않았습니다." },
 { L"Ocultar Detalhes", L"세부사항 가리기" },
 { L"Mostrar Detalhes", L"세부사항 보기" },
 { L"Windows Hello ou Digite a Senha|Windows Hello or Enter Password", L"Windows Hello 또는 암호 입력" },

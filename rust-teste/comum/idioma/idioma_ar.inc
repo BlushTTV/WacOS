@@ -1607,6 +1607,7 @@
 { L"Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.", L"انقر على إعادة الفتح لفتح التطبيق مرة أخرى. انقر على إبلاغ لعرض التفاصيل." },
 { L"Reabrir", L"إعادة الفتح" },
 { L"Relatar…", L"إبلاغ…" },
+{ L"O Windows não criou um relatório para esta falha.", L"لم ينشئ Windows تقريرًا عن هذا العطل." },
 { L"Apps que fecham inesperadamente", L"التطبيقات التي تُغلق بشكل غير متوقع" },
 { L"O alerta do Mac no lugar do \"parou de funcionar\" do Windows", L"تنبيه Mac بدلاً من رسالة \"توقف عن العمل\" في Windows" },
 { L"Esconder as telas do Windows", L"إخفاء شاشات Windows" },

@@ -1546,6 +1546,7 @@
 { L"Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.", L"Uygulamayı yeniden açmak için Yeniden Aç’ı tıklayın. Ayrıntıları görmek için Bildir’i tıklayın." },
 { L"Reabrir", L"Yeniden Aç" },
 { L"Relatar…", L"Bildir…" },
+{ L"O Windows não criou um relatório para esta falha.", L"Windows bu çökme için bir rapor oluşturmadı." },
 { L"Apps que fecham inesperadamente", L"Beklenmedik şekilde kapanan uygulamalar" },
 { L"O alerta do Mac no lugar do \"parou de funcionar\" do Windows", L"Windows’un \"çalışmayı durdurdu\" iletisi yerine Mac uyarısı" },
 { L"Esconder as telas do Windows", L"Windows ekranlarını gizle" },

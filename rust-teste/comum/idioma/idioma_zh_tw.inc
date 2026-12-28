@@ -3484,6 +3484,7 @@
 { L"Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.", L"按一下「重新打開」來再次打開 App。按一下「回報」來查看詳細資訊。" },
 { L"Reabrir", L"重新打開" },
 { L"Relatar…", L"回報⋯" },
+{ L"O Windows não criou um relatório para esta falha.", L"Windows 沒有為這次當機建立報告。" },
 { L"Apps que fecham inesperadamente", L"意外結束的 App" },
 { L"O alerta do Mac no lugar do \"parou de funcionar\" do Windows", L"以 Mac 提示代替 Windows 的「已停止運作」" },
 { L"Esconder as telas do Windows", L"隱藏 Windows 畫面" },

@@ -1596,6 +1596,7 @@
 { L"Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.", L"Bấm Mở lại để mở lại ứng dụng. Bấm Báo cáo để xem chi tiết." },
 { L"Reabrir", L"Mở lại" },
 { L"Relatar…", L"Báo cáo…" },
+{ L"O Windows não criou um relatório para esta falha.", L"Windows không tạo báo cáo cho sự cố này." },
 { L"Ocultar Detalhes", L"Ẩn chi tiết" },
 { L"Mostrar Detalhes", L"Hiển thị chi tiết" },
 { L"Windows Hello ou Digite a Senha|Windows Hello or Enter Password", L"Windows Hello hoặc nhập mật khẩu" },
