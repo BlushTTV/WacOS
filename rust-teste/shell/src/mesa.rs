@@ -4309,8 +4309,7 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
                 load_wallpapers();
             }
             if wp.0 == SPI_SETWORKAREA.0 as usize && is_primary {
-                arrange(false);
-                redraw();
+                SetTimer(st.ctl, 8, 80, None); // um aviso por monitor: arruma uma vez só, depois do último
             }
             return LRESULT(0);
         }
@@ -5236,6 +5235,13 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
                     RELEU_AT.store(GetTickCount(), Ordering::Relaxed);
                     if desk_exists() {
                         reload_se_mudou();
+                    }
+                }
+                8 => {
+                    let _ = KillTimer(h, 8);
+                    if desk_exists() {
+                        arrange(false);
+                        redraw();
                     }
                 }
                 7 => {

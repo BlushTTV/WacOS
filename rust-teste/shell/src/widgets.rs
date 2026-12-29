@@ -3034,6 +3034,7 @@ unsafe fn sync_weather_animation(st: &mut S, foreground: Option<RECT>) {
 
 /// o timer que confere, logo depois da abertura, se nenhum widget ficou por cima de um app
 const TIMER_PILHA: usize = 0x5057;
+const TIMER_AREA: usize = 0x5058;
 static CONFERIDAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let st = s();
@@ -3149,12 +3150,23 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             reposition_all();
             LRESULT(0)
         }
+        // o Windows avisa cada janela uma vez por monitor, e as duas desta classe recebem: reposicionar a cada aviso
+        // segurava a interface. Uma vez só, depois do último
+        WM_SETTINGCHANGE if wp.0 as u32 == SPI_SETWORKAREA.0 => {
+            if h == st.timer {
+                SetTimer(h, TIMER_AREA, 80, None);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_AREA => {
+            let _ = KillTimer(h, TIMER_AREA);
+            sync_weather_animation(st, foreground_bounds());
+            reposition_all();
+            LRESULT(0)
+        }
         WM_SETTINGCHANGE => {
             st.windows_reduce_motion = weather_sky::windows_reduces_motion();
             sync_weather_animation(st, foreground_bounds());
-            if wp.0 as u32 == SPI_SETWORKAREA.0 {
-                reposition_all();
-            }
             LRESULT(0)
         }
         _ => DefWindowProcW(h, m, wp, lp),
