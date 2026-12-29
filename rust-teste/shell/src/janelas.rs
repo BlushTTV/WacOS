@@ -366,7 +366,8 @@ fn tela_cheia_exclusiva() -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     static ULTIMO: AtomicU64 = AtomicU64::new(0);
     unsafe {
-        let Ok(q) = SHQueryUserNotificationState() else { return false };
+        // sem resposta com o Explorador aberto: ele está ocupado, e na dúvida o gancho fica para depois
+        let Some(q) = crate::explorador::estado_avisos() else { return crate::explorador::aberto() };
         if !(q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_BUSY || q == QUNS_PRESENTATION_MODE) {
             return false;
         }

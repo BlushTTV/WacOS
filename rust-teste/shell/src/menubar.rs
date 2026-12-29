@@ -4418,7 +4418,7 @@ pub fn hwnd() -> HWND {
 /// a janela em tela cheia é de um jogo (ou o Windows está em Direct3D exclusivo)? Na dúvida, sim: a barra de menus e a
 /// Ilha não põem nada por cima, porque isso pode tirar o jogo da tela cheia
 pub fn janela_de_jogo(h: HWND) -> bool {
-    let d3d = unsafe { SHQueryUserNotificationState() }.map(|q| q == QUNS_RUNNING_D3D_FULL_SCREEN).unwrap_or(false);
+    let d3d = crate::explorador::estado_avisos() == Some(QUNS_RUNNING_D3D_FULL_SCREEN);
     if d3d || h.0.is_null() || crate::jogos::classe_de_jogo(&crate::shell::class_name(h)) {
         return true;
     }

@@ -471,7 +471,7 @@ pub fn devolve_alheias(v: &[HWND]) {
     }
     unsafe {
         // Raising an always-on-top window on the game's monitor can interrupt exclusive fullscreen.
-        let exclusive_monitor = if SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN) {
+        let exclusive_monitor = if crate::explorador::estado_avisos() == Some(QUNS_RUNNING_D3D_FULL_SCREEN) {
             MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONULL)
         } else {
             HMONITOR::default()

@@ -108,7 +108,7 @@ fn is_game(fg: HWND, pid: u32) -> Option<(String, &'static str)> {
         return Some((exe, "pasta de jogos"));
     }
     // Direct3D em tela cheia exclusiva (o Windows sabe): jogo
-    if unsafe { SHQueryUserNotificationState() }.is_ok_and(|q| q == QUNS_RUNNING_D3D_FULL_SCREEN) && covers_monitor(fg) {
+    if crate::explorador::estado_avisos() == Some(QUNS_RUNNING_D3D_FULL_SCREEN) && covers_monitor(fg) {
         return Some((exe, "Direct3D em tela cheia"));
     }
     None
@@ -366,7 +366,7 @@ fn remember_fullscreen_window(h: HWND, periodic: bool) {
     let handle = h.0 as isize;
     if crate::principal::is_fullscreen(h) {
         FULLSCREEN_WINDOW.store(handle, Ordering::Relaxed);
-        if let Ok(state) = unsafe { SHQueryUserNotificationState() } {
+        if let Some(state) = crate::explorador::estado_avisos() {
             if state == QUNS_RUNNING_D3D_FULL_SCREEN {
                 EXCLUSIVE_WINDOW.store(handle, Ordering::Relaxed);
             } else if periodic {

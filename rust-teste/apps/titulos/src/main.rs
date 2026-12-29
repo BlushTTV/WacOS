@@ -71,6 +71,16 @@ mod shell {
         }
     }
 }
+/// o que o janelas.rs pergunta ao Explorador: aqui direto ao Windows
+mod explorador {
+    use comum::windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE};
+    pub fn estado_avisos() -> Option<QUERY_USER_NOTIFICATION_STATE> {
+        unsafe { SHQueryUserNotificationState().ok() }
+    }
+    pub fn aberto() -> bool {
+        false
+    }
+}
 /// sem a notificação do Shell: só o log
 mod atualizacao {
     pub fn avisar(title: &str, body: &str) {

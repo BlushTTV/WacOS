@@ -3,7 +3,9 @@
 #![allow(dead_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
@@ -135,7 +137,13 @@ pub fn icons() -> Vec<TrayIcon> {
 pub fn set_icons(v: Vec<TrayIcon>) {
     s().icons = v;
 }
-fn explorer_tray() -> HWND {
+/// a nossa Shell_TrayWnd, para quem procura a do Explorador fora da thread da interface
+static NOSSA: AtomicIsize = AtomicIsize::new(0);
+pub fn ativa() -> bool {
+    NOSSA.load(Ordering::Relaxed) != 0
+}
+pub fn explorer_tray() -> HWND {
+    let nossa = HWND(NOSSA.load(Ordering::Relaxed) as *mut c_void);
     unsafe {
         let mut h = HWND::default();
         loop {
@@ -143,7 +151,7 @@ fn explorer_tray() -> HWND {
             if h.0.is_null() {
                 return h;
             }
-            if h != s().tray {
+            if h != nossa {
                 return h;
             }
         }
@@ -357,20 +365,39 @@ fn mudanca_adiada() {
         SetTimer(t, 0x7A1, 40, Some(agora));
     }
 }
-/// repassa à barra do Windows (escondida), com limite de tempo: um Explorador travado não segura o Shell
+/// repassa à barra do Windows (escondida) e espera a resposta, com limite de tempo: um Explorador travado não segura o
+/// Shell. Se quem mandou não espera resposta, nem isso
 fn forward(m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     let ex = explorer_tray();
     if ex.0.is_null() {
         return LRESULT(0);
     }
-    let mut r = 0usize;
-    unsafe {
-        if SendMessageTimeoutW(ex, m, w_, l, SMTO_ABORTIFHUNG | SMTO_NORMAL, 300, Some(&mut r)).0 != 0 {
-            LRESULT(r as isize)
-        } else {
-            LRESULT(0)
+    if m != WM_COPYDATA && unsafe { InSendMessageEx(None) } & (ISMEX_SEND | ISMEX_CALLBACK) == 0 {
+        unsafe {
+            let _ = SendNotifyMessageW(ex, m, w_, l);
         }
+        return LRESULT(0);
     }
+    thread_local! {
+        static PRAZO: Cell<Option<Instant>> = const { Cell::new(None) };
+        static FALHOU: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    let (fora, agora) = (PRAZO.get(), Instant::now());
+    // registrar ou mudar um appbar (ABM_NEW, REMOVE, QUERYPOS, SETPOS e SETSTATE) tem sempre os 300 ms
+    let muda = m == WM_COPYDATA && unsafe { appbar_msg(&*(l.0 as *const COPYDATASTRUCT)) }.is_some_and(|a| matches!(a, 0..=3 | 10));
+    let falhou = FALHOU.get().filter(|f| !muda && agora.duration_since(*f) < Duration::from_secs(2)).is_some();
+    let limite = crate::explorador::limite(fora, agora, falhou);
+    PRAZO.set(fora.or(Some(agora + limite)));
+    // o ABM_QUERYPOS só pergunta
+    let entrega = muda && unsafe { appbar_msg(&*(l.0 as *const COPYDATASTRUCT)) } != Some(2);
+    let r = unsafe { crate::explorador::repassa(ex, m, w_, l, limite, entrega) };
+    PRAZO.set(fora);
+    if r.is_some() {
+        FALHOU.set(None);
+    } else if !falhou {
+        FALHOU.set(Some(agora));
+    }
+    LRESULT(r.unwrap_or(0))
 }
 /// issue #384: barras de outros programas que reservam uma borda da tela (AppBar: SideDesk). O SHAppBarMessage chega
 /// como WM_COPYDATA com dwData 0 (APPBARMSGDATA3264: hWnd em 32 bits no byte 4, uEdge no 12, ABM_* no 40); o
@@ -379,14 +406,15 @@ fn forward(m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
 /// issue #319: a janela de um appbar (MyDockFinder) pode ser bem maior que a faixa que ele realmente reserva —
 /// espaço transparente para ampliação/sombra. O Windows usa o rc pedido, não o GetWindowRect inteiro.
 static APPBARS: Global<Vec<(isize, u32, RECT)>> = Global::new(Vec::new());
+/// o ABM_* de um SHAppBarMessage
+unsafe fn appbar_msg(cd: &COPYDATASTRUCT) -> Option<u32> {
+    (cd.dwData == 0 && !cd.lpData.is_null() && cd.cbData >= 44).then(|| *((cd.lpData as *const u8).add(40) as *const u32))
+}
 unsafe fn anota_appbar(cd: &COPYDATASTRUCT) {
-    if cd.lpData.is_null() || cd.cbData < 44 {
-        return;
-    }
+    let Some(msg) = appbar_msg(cd) else { return };
     let b = cd.lpData as *const u8;
     let hw = HWND(*(b.add(4) as *const u32) as usize as *mut c_void);
     let edge = *(b.add(12) as *const u32);
-    let msg = *(b.add(40) as *const u32);
     if !IsWindow(hw).as_bool() || crate::apps::is_shell_window(hw) {
         return;
     }
@@ -495,13 +523,19 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
             let msg = *(cd.lpData as *const u32).add(1);
             std::ptr::copy_nonoverlapping(src, &mut n as *mut _ as *mut u8, len);
             let ours = on_notify(msg, &n);
-            let theirs = forward(m, w_, l);
-            return LRESULT((ours || theirs.0 != 0) as isize);
+            // a barra do Explorador recebe o mesmo aviso sem a interface esperar por ela: a resposta é a nossa. FALSE
+            // num ícone que não temos faz o app mandar o NIM_ADD
+            let campos = [std::mem::offset_of!(NotifyIconData32, icon), std::mem::offset_of!(NotifyIconData32, balloon)].map(|c| c + 8);
+            crate::explorador::repassa_icone(w_.0, std::slice::from_raw_parts(cd.lpData as *const u8, cd.cbData as usize), campos);
+            return LRESULT(ours as isize);
         }
         return forward(m, w_, l);
     }
     if m == WM_WINDOWPOSCHANGED && (*(l.0 as *const WINDOWPOS)).flags.0 & SWP_SHOWWINDOW.0 != 0 {
         let _ = ShowWindow(h, SW_HIDE);
+    }
+    if m == crate::explorador::WM_ESTADO_AVISOS {
+        return LRESULT(crate::explorador::estado_avisos().unwrap_or(QUNS_ACCEPTS_NOTIFICATIONS).0 as isize);
     }
     // mensagens registradas (>= 0xC000) não são do protocolo da bandeja
     if (WM_USER..0xC000).contains(&m) || m == WM_COMMAND || m == WM_ACTIVATEAPP {
@@ -553,6 +587,7 @@ pub fn start(changed: Box<dyn Fn()>) {
         s().tray = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("Shell_TrayWnd"), w!(""), WS_POPUP, tb.left, tb.top, tb.right - tb.left, tb.bottom - tb.top, None, None, shell::inst(), None).unwrap_or_default();
         let _ = CreateWindowExW(WINDOW_EX_STYLE(0), w!("TrayNotifyWnd"), PCWSTR::null(), WS_CHILD, 0, 0, 1, 1, s().tray, None, shell::inst(), None);
     }
+    NOSSA.store(s().tray.0 as isize, Ordering::Relaxed);
     // o Shell roda elevado: sem isto o UIPI derruba o WM_COPYDATA (o Shell_NotifyIcon) dos apps comuns, de nível médio
     // (OpenVPN GUI, ShareX, UniKey), e o ícone deles nunca chegava na barra; só os apps de administrador apareciam
     unsafe {
@@ -582,6 +617,7 @@ pub fn stop() {
         let _ = DestroyWindow(s().tray);
     }
     s().tray = HWND::default();
+    NOSSA.store(0, Ordering::Relaxed);
     if !SEM_AVISO.load(Ordering::Relaxed) {
         avisar_apps();
     }

@@ -10619,7 +10619,7 @@ fn janela_cheia() -> Option<HWND> {
         return Some(h);
     }
     unsafe {
-        if let Ok(q) = SHQueryUserNotificationState() {
+        if let Some(q) = crate::explorador::estado_avisos() {
             if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE {
                 return Some(HWND::default());
             }

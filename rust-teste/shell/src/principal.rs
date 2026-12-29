@@ -1713,12 +1713,37 @@ fn estado_da_barra(set: bool, estado: usize) -> usize {
     unsafe { SHAppBarMessage(if set { ABM_SETSTATE } else { ABM_GETSTATE }, &mut d) }
 }
 /// issue #37: barra do Windows em "ocultar automaticamente" brigava pela área de trabalho: desligado enquanto o Shell roda
+/// Numa thread: no início do Shell o Explorador refaz a barra dele e pode levar segundos para responder
 fn ocultar_automatico_off() {
-    if shell::foto() {
+    static PERGUNTANDO: AtomicBool = AtomicBool::new(false);
+    if shell::foto() || PERGUNTANDO.swap(true, Ordering::AcqRel) {
         return;
+    }
+    std::thread::spawn(|| {
+        ocultar_automatico_off_agora();
+        PERGUNTANDO.store(false, Ordering::Release);
+    });
+}
+/// quem desliga e quem devolve não se cruzam: a resposta pode chegar com o Shell já saindo
+static OCULTAR_BARRA: Mutex<()> = Mutex::new(());
+fn ocultar_automatico_off_agora() {
+    // 0 é "não oculta" e também "o Explorador não respondeu": só vale perguntar quando ele está respondendo
+    for _ in 0..60 {
+        let ex = tray::explorer_tray();
+        if ex.0.is_null() || unsafe { SendMessageTimeoutW(ex, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK, 100, None) }.0 != 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if QUITTING.load(Ordering::Acquire) {
+            return;
+        }
     }
     let st = estado_da_barra(false, 0);
     if st & ABS_AUTOHIDE as usize == 0 {
+        return;
+    }
+    let _um = OCULTAR_BARRA.lock();
+    if QUITTING.load(Ordering::Acquire) {
         return;
     }
     if shell::setting("barra_windows_ocultar_antes", "").is_empty() {
@@ -1728,6 +1753,21 @@ fn ocultar_automatico_off() {
     log!("barra do Windows: ocultar automaticamente desligado enquanto o Shell roda (estado {st})");
 }
 fn ocultar_automatico_restore() {
+    // sem parar aqui: o Explorador pode estar esperando esta thread para responder à outra, e numa queda a trava pode
+    // ter ficado presa
+    let fim = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let _um = loop {
+        match OCULTAR_BARRA.try_lock() {
+            Ok(g) => break Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+            Err(_) if CRASHED.load(Ordering::Relaxed) || std::time::Instant::now() > fim => break None,
+            Err(_) => unsafe {
+                let mut m = MSG::default();
+                let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            },
+        }
+    };
     let before = shell::setting("barra_windows_ocultar_antes", "");
     if before.is_empty() {
         return;
@@ -1967,9 +2007,10 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
         want
     }
 }
-pub fn apply_work_area() {
+/// true: a área de trabalho não era a nossa e foi posta de volta
+pub fn apply_work_area() -> bool {
     if QUITTING.load(Ordering::Relaxed) || shell::foto() {
-        return;
+        return false;
     }
     let mut changed = false;
     unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
@@ -2001,7 +2042,7 @@ pub fn apply_work_area() {
         let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut changed as *mut _ as isize));
     }
     if !changed {
-        return;
+        return false;
     }
     // avisa só as janelas dos apps: o DefWindowProc reencaixa as maximizadas na área nova
     unsafe extern "system" fn cb2(h: HWND, _: LPARAM) -> BOOL {
@@ -2019,6 +2060,82 @@ pub fn apply_work_area() {
     }
     unsafe {
         let _ = EnumWindows(Some(cb2), LPARAM(0));
+    }
+    true
+}
+
+/// Quando reaplicar a área de trabalho que outro programa mudou. No início do Shell o Explorador refaz a dele por vários
+/// segundos: a cada volta nossa ele a mudava de novo, e cada mudança é um aviso para todas as janelas, uma por monitor.
+/// As mensagens enviadas passam na frente das da fila, e a interface ficava segundos sem tratar cliques e timers.
+/// A primeira volta é na hora; enquanto o outro insiste, as seguintes esperam cada vez mais
+#[derive(Clone, Copy)]
+struct Briga {
+    /// a última vez em que a área foi posta de volta
+    volta: Option<std::time::Instant>,
+    espera: u32,
+    marcada: bool,
+    /// a volta em andamento: um aviso que chega no meio dela fica para o timer
+    voltando: bool,
+}
+impl Briga {
+    const MENOR: u32 = 150;
+    const MAIOR: u32 = 2400;
+    const NOVA: Self = Self { volta: None, espera: Self::MENOR, marcada: false, voltando: false };
+    /// chegou um aviso de mudança. Some(0): reaplica já; Some(ms): marca o timer; None: já está marcado
+    fn aviso(&mut self, agora: std::time::Instant) -> Option<u32> {
+        if self.marcada {
+            return None;
+        }
+        let calma = std::time::Duration::from_millis(2 * Self::MAIOR as u64);
+        if !self.voltando && self.volta.map_or(true, |v| agora.duration_since(v) > calma) {
+            self.espera = Self::MENOR;
+            self.voltando = true;
+            return Some(0);
+        }
+        self.marcada = true;
+        Some(self.espera)
+    }
+    /// `mudou`: a área estava mesmo diferente (um aviso à toa não conta)
+    fn reaplicada(&mut self, agora: std::time::Instant, mudou: bool, timer: bool) {
+        self.voltando = false;
+        if mudou {
+            if timer {
+                self.espera = (self.espera * 4).min(Self::MAIOR);
+            }
+            self.volta = Some(agora);
+        }
+    }
+}
+thread_local! {
+    static BRIGA: std::cell::Cell<Briga> = const { std::cell::Cell::new(Briga::NOVA) };
+}
+fn devolve_area(timer: bool) {
+    let mut b = BRIGA.get();
+    b.voltando = true;
+    b.marcada &= !timer;
+    BRIGA.set(b);
+    let mudou = apply_work_area();
+    crate::limites::reconferir_todas(); // as janelas que o Windows pôs debaixo da barra nessa hora voltam
+    let mut b = BRIGA.get();
+    b.reaplicada(std::time::Instant::now(), mudou, timer);
+    BRIGA.set(b);
+}
+unsafe fn area_mudada(h: HWND) {
+    unsafe extern "system" fn depois(h: HWND, _: u32, id: usize, _: u32) {
+        let _ = KillTimer(h, id);
+        devolve_area(true);
+    }
+    let mut b = BRIGA.get();
+    let quando = b.aviso(std::time::Instant::now());
+    BRIGA.set(b);
+    match quando {
+        Some(0) => devolve_area(false),
+        Some(ms) => {
+            if SetTimer(h, 0x182, ms, Some(depois)) == 0 {
+                devolve_area(true);
+            }
+        }
+        None => {}
     }
 }
 fn restore() {
@@ -2309,7 +2426,7 @@ pub fn nao_incomodar(mon: HMONITOR) -> bool {
         return false;
     }
     unsafe {
-        if let Ok(q) = SHQueryUserNotificationState() {
+        if let Some(q) = crate::explorador::estado_avisos() {
             if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE || q == QUNS_BUSY {
                 return true;
             }
@@ -2908,8 +3025,8 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         crate::limites::reconferir_todas();
     }
     if m == WM_SETTINGCHANGE && w_.0 == SPI_SETWORKAREA.0 as usize && !QUITTING.load(Ordering::Relaxed) {
-        // outro programa devolveu a área de trabalho para a tela inteira: reaplica a nossa NA HORA (issue #1), no
-        // máximo 8 por segundo; a briga (3 ou mais em 1 s) desliga o ocultar automático da barra do Windows (issue #62)
+        // outro programa devolveu a área de trabalho para a tela inteira: reaplica a nossa NA HORA (issue #1), e com
+        // calma se ele insiste; a briga (3 ou mais em 1 s) desliga o ocultar automático da barra do Windows (issue #62)
         static WIN: AtomicU32 = AtomicU32::new(0);
         static N: AtomicI32 = AtomicI32::new(0);
         let now = GetTickCount();
@@ -2919,8 +3036,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         }
         let n = N.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 {
-            apply_work_area();
-            crate::limites::reconferir_todas(); // as janelas que o Windows pôs debaixo da barra nessa hora voltam
+            area_mudada(h);
         }
         if n == 3 {
             ocultar_automatico_off();
@@ -3350,7 +3466,9 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                     hide_taskbars();
                     crate::anim::lento("tique: hide_taskbars", t);
                     let t = crate::anim::now();
-                    apply_work_area();
+                    if !BRIGA.get().marcada {
+                        apply_work_area();
+                    }
                     crate::anim::lento("tique: apply_work_area", t);
                     let t = crate::anim::now();
                     // a reserva do Finder e a Captura residente conferidas numa thread (procurar as janelas e abrir os
@@ -3918,7 +4036,41 @@ pub fn rodar(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{key_thread_needed, visao_pedida};
+    use super::{key_thread_needed, visao_pedida, Briga};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn area_volta_na_hora_e_a_briga_espaca_as_voltas() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut b = Briga::NOVA;
+        assert_eq!(b.aviso(t), Some(0)); // a primeira, na hora
+        b.reaplicada(t, true, false);
+        let (mut agora, mut esperas) = (t, vec![]);
+        for _ in 0..4 {
+            let e = b.aviso(agora).unwrap();
+            assert_eq!(b.aviso(agora), None); // os avisos dos outros monitores não marcam de novo
+            agora += ms(e as u64);
+            b.marcada = false;
+            b.reaplicada(agora, true, true);
+            esperas.push(e);
+        }
+        assert_eq!(esperas, [150, 600, 2400, 2400]);
+        assert_eq!(b.aviso(agora + ms(5000)), Some(0)); // acabou a briga: na hora de novo
+        assert_eq!(b.aviso(agora + ms(5000)), Some(150)); // chegou no meio da volta: não reentra
+        b.marcada = false;
+        b.reaplicada(agora + ms(5000), true, false);
+        assert_eq!(b.aviso(agora + ms(5001)), Some(150));
+    }
+    #[test]
+    fn aviso_a_toa_nao_conta_como_briga() {
+        let t = Instant::now();
+        let mut b = Briga::NOVA;
+        for _ in 0..5 {
+            assert_eq!(b.aviso(t), Some(0));
+            b.reaplicada(t, false, false);
+        }
+    }
 
     #[test]
     fn win_tab_devolvido_ao_windows_deixa_a_visao_de_tarefas_aberta() {
