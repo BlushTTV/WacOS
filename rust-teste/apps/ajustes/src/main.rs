@@ -5373,6 +5373,7 @@ fn main() {
         }
         flush_slide();
         flush_settings_writes();
+        w_tela::esperar_intensidade();
     }
 }
 

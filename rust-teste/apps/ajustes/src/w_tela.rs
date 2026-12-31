@@ -177,6 +177,7 @@ pub fn luz_noturna() -> Option<bool> {
     nl_ler(&wc::binary(HKEY_CURRENT_USER, NL_KEY, "Data")?).map(|x| x.0)
 }
 pub fn set_luz_noturna(on: bool) -> bool {
+    esperar_intensidade(); // o Windows não aceita ligar ou desligar com a prévia ativa
     let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let novo = wc::binary(HKEY_CURRENT_USER, NL_KEY, "Data").and_then(|d| nl_mudar(&d, on, agora));
     novo.is_some_and(|d| wc::set_binary(HKEY_CURRENT_USER, NL_KEY, "Data", &d))
@@ -231,13 +232,30 @@ fn nl_intensidade(d: &[u8]) -> Option<(std::ops::Range<usize>, i32)> {
     }
     Some((p..p, 48))
 }
+/// o lugar do campo 0x46, a prévia: com ela o Windows muda a cor na hora; sem ela, guarda a temperatura e a tela pode
+/// ficar como estava. O Configurações a liga enquanto o controle é arrastado
+fn nl_previa(d: &[u8]) -> Option<std::ops::Range<usize>> {
+    let d = d.get(..19 + *d.get(18)? as usize)?;
+    let mut p = 23;
+    while *d.get(p)? != 0 {
+        let (id, _, _, fim) = bond_campo(d, p)?;
+        if id >= 0x46 {
+            return Some(p..if id == 0x46 { fim } else { p });
+        }
+        p = fim;
+    }
+    Some(p..p)
+}
 /// 0% são 6500 K e 100%, 1200 K, como o controle do Configurações
-fn nl_mudar_intensidade(d: &[u8], v: i32, agora: std::time::Duration) -> Option<Vec<u8>> {
+fn nl_mudar_intensidade(d: &[u8], v: i32, previa: bool, agora: std::time::Duration) -> Option<Vec<u8>> {
     let (campo, _) = nl_intensidade(d)?;
+    let campo_previa = nl_previa(d)?;
+    let nova_previa: &[u8] = if previa { &[0xC2, 0x46, 1] } else { &[] };
     let mut novo = [0xCF, 0x28, 0, 0];
     varint((6500 - 53 * v.clamp(0, 100)) as u64 * 2, &mut novo[2..]);
     let mut n = d.to_vec();
-    n[18] = u8::try_from(n[18] as usize + novo.len() - campo.len()).ok().filter(|t| t & 0x80 == 0)?;
+    n[18] = u8::try_from(n[18] as usize + novo.len() + nova_previa.len() - campo.len() - campo_previa.len()).ok().filter(|t| t & 0x80 == 0)?;
+    n.splice(campo_previa, nova_previa.iter().copied()); // vem depois da temperatura
     n.splice(campo, novo);
     nl_carimbar(&mut n, agora);
     Some(n)
@@ -248,33 +266,46 @@ fn intensidade() -> Option<i32> {
     let quer = *NL_QUER.lock().unwrap();
     quer.or_else(|| Some(nl_intensidade(&wc::binary(HKEY_CURRENT_USER, NL_AJUSTES, "Data")?)?.1))
 }
-/// a tela acompanha o arrasto, mas com no máximo 10 gravações por segundo, fora da thread da interface
+/// a tela acompanha o arrasto a cada 16 ms, como no Configurações (com menos, a cor muda aos saltos), fora da thread da
+/// interface; 0,3 s depois do último valor a prévia é desligada
 fn set_intensidade(v: i32) {
     if NL_QUER.lock().unwrap().replace(v).is_some() {
         return; // a thread em curso pega o valor novo
     }
     std::thread::spawn(|| {
-        let mut feito = None;
+        let gravar = |v: i32, previa: bool| {
+            let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            if let Some(n) = wc::binary(HKEY_CURRENT_USER, NL_AJUSTES, "Data").and_then(|d| nl_mudar_intensidade(&d, v, previa, agora)) {
+                wc::set_binary(HKEY_CURRENT_USER, NL_AJUSTES, "Data", &n);
+            }
+        };
+        let (mut feito, mut parado) = (None, 0);
         loop {
-            let v = {
+            {
                 let mut quer = NL_QUER.lock().unwrap();
-                if *quer == feito {
+                parado = if *quer == feito { parado + 1 } else { 0 };
+                feito = *quer;
+                if parado == 20 {
+                    gravar(feito.unwrap_or(48), false);
                     *quer = None;
                     return;
                 }
-                feito = *quer;
-                quer.unwrap_or(48)
-            };
-            let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            let atual = wc::binary(HKEY_CURRENT_USER, NL_AJUSTES, "Data");
-            if atual.as_deref().and_then(nl_intensidade).is_some_and(|x| x.0.is_empty() || x.1 != v) {
-                if let Some(n) = atual.and_then(|d| nl_mudar_intensidade(&d, v, agora)) {
-                    wc::set_binary(HKEY_CURRENT_USER, NL_AJUSTES, "Data", &n);
-                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            if parado == 0 {
+                gravar(feito.unwrap_or(48), true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
         }
     });
+}
+/// o último valor do arrasto ainda pode estar a caminho (os Ajustes fechando, o Night Shift mudando)
+pub fn esperar_intensidade() {
+    for _ in 0..100 {
+        if NL_QUER.lock().unwrap().is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 // ---- rotação
@@ -551,15 +582,22 @@ mod tests {
             assert_eq!(nl_intensidade(&d).map(|x| x.1), Some(v));
             // com o campo e sem ele, sai o mesmo bloco
             for de in [com(&[0xCF, 0x28, 0xC8, 0x65]), com(&[])] {
-                assert_eq!(nl_mudar_intensidade(&de, v, agora).unwrap()[15..], d[15..]);
+                assert_eq!(nl_mudar_intensidade(&de, v, false, agora).unwrap()[15..], d[15..]);
             }
         }
         assert_eq!(nl_intensidade(&com(&[])).map(|x| x.1), Some(48));
-        assert!((0..=100).all(|v| nl_intensidade(&nl_mudar_intensidade(&com(&[]), v, agora).unwrap()).unwrap().1 == v));
+        assert!((0..=100).all(|v| nl_intensidade(&nl_mudar_intensidade(&com(&[]), v, false, agora).unwrap()).unwrap().1 == v));
         // campos antes dele (agendamento ligado) ficam; um bloco cortado ou desconhecido não é tocado
         let ligado = blob_ajustes(&[&[2, 1, 0xC2, 0x0A, 1][..], &horas, &[0xCF, 0x28, 0xA2, 0x45], &resto].concat());
-        assert_eq!(nl_mudar_intensidade(&ligado, 39, agora).unwrap()[15..], ligado[15..]);
+        assert_eq!(nl_mudar_intensidade(&ligado, 39, false, agora).unwrap()[15..], ligado[15..]);
         assert!((0..ligado.len() - 3).all(|k| nl_intensidade(&ligado[..k]).is_none()));
         assert!(nl_intensidade(&blob_ajustes(&[0xC9, 0x0A, 1, 0x41])).is_none());
+        // no arrasto a prévia entra uma vez só, no fim do bloco, e sai sem deixar nada
+        let previa = blob_ajustes(&[&horas[..], &[0xCF, 0x28, 0xA2, 0x45], &resto, &[0xC2, 0x46, 1]].concat());
+        let sem = com(&[0xCF, 0x28, 0xA2, 0x45]);
+        for de in [com(&[]), sem.clone(), previa.clone()] {
+            assert_eq!(nl_mudar_intensidade(&de, 39, true, agora).unwrap()[15..], previa[15..]);
+            assert_eq!(nl_mudar_intensidade(&de, 39, false, agora).unwrap()[15..], sem[15..]);
+        }
     }
 }
