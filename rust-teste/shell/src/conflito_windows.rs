@@ -101,8 +101,8 @@ fn marca_perguntado(chave: &str, aberta: bool) {
 
 /// monta e abre a pergunta, no alerta padrão do Shell (alertas::perguntar, o mesmo do Esvaziar Lixeira): Substituir
 /// (o azul), Manter Ambos, Ignorar e Parar (Esc), empilhados como no Mac. `resto`: quantos conflitos ainda faltam além
-/// deste (mostra o Aplicar a Todos)
-fn pergunta_ui(nome: &str, mover: bool, resto: usize, f: Box<dyn FnOnce(Escolha, bool)>) -> bool {
+/// deste (mostra o Aplicar a Todos). `win`: a janela do Windows que espera a resposta
+fn pergunta_ui(win: HWND, nome: &str, mover: bool, resto: usize, f: Box<dyn FnOnce(Escolha, bool)>) -> bool {
     let titulo = if nome.is_empty() { tr("Já existe um item com este nome neste local.") } else { format!("{}{nome}{}", tr("Já existe um item chamado “"), tr("” neste local.")) };
     let texto = if mover { tr("Deseja substituí-lo pelo que você está movendo?") } else { tr("Deseja substituí-lo pelo que você está copiando?") };
     let mut opcoes = Vec::new();
@@ -121,7 +121,7 @@ fn pergunta_ui(nome: &str, mover: bool, resto: usize, f: Box<dyn FnOnce(Escolha,
         ..Default::default()
     };
     let mut f = Some(f);
-    alertas::perguntar(
+    let ok = alertas::perguntar(
         p,
         HWND::default(),
         None,
@@ -138,15 +138,20 @@ fn pergunta_ui(nome: &str, mover: bool, resto: usize, f: Box<dyn FnOnce(Escolha,
             }
         }),
         None,
-    )
+    );
+    if ok {
+        alertas::vigiar(win);
+    }
+    ok
 }
 /// a mesma pergunta pedida de uma thread: espera a resposta (None: não deu para perguntar)
-fn pergunta_da_thread(nome: String, mover: bool, resto: usize) -> Option<(Escolha, bool)> {
+fn pergunta_da_thread(win: HWND, nome: String, mover: bool, resto: usize) -> Option<(Escolha, bool)> {
     let (tx, rx) = mpsc::channel::<Option<(Escolha, bool)>>();
     let tx2 = tx.clone();
+    let win = win.0 as isize;
     shell::na_interface(Box::new(move || {
         let tx3 = tx2.clone();
-        let ok = pergunta_ui(&nome, mover, resto, Box::new(move |e, t| {
+        let ok = pergunta_ui(HWND(win as *mut _), &nome, mover, resto, Box::new(move |e, t| {
             let _ = tx3.send(Some((e, t)));
         }));
         if !ok {
@@ -195,6 +200,7 @@ pub fn pergunta(win: isize, tile: &str, texto: &str, item: &str, start: &str) ->
         return true;
     }
     let ok = pergunta_ui(
+        HWND(win as *mut _),
         &nome,
         mover,
         0,
@@ -391,7 +397,7 @@ unsafe fn conflitos_de_arquivo(h: HWND, els: &[El], caixas: &[&El], continuar: &
             respostas.push(e);
             continue;
         }
-        match pergunta_da_thread(nome_do_par(k), mover, total - k - 1) {
+        match pergunta_da_thread(h, nome_do_par(k), mover, total - k - 1) {
             None => {
                 semwin::devolve(h);
                 return;
@@ -479,7 +485,7 @@ unsafe fn copiar_arquivo(h: HWND, els: &[El], substituir: &El, ambos: &El) {
     if semwin::tira_da_tela(h).is_none() {
         return;
     }
-    let Some((e, todos)) = pergunta_da_thread(nome.clone(), mover, resto) else {
+    let Some((e, todos)) = pergunta_da_thread(h, nome.clone(), mover, resto) else {
         semwin::devolve(h);
         return;
     };

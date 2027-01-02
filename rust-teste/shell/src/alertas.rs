@@ -131,6 +131,8 @@ struct S {
     tentativas: i32,
     // o alerta
     target: HWND,
+    /// a janela de quem a pergunta fala (vigiar): se ela sumir, a pergunta some junto
+    vigia: HWND,
     on_yes: Option<Box<dyn FnOnce()>>,
     /// pergunta de três respostas do próprio Shell (escolher): 1 = o botão azul, 2 = o terceiro, 0 = Cancelar
     on_choice: Option<Box<dyn FnOnce(i32)>>,
@@ -1137,6 +1139,7 @@ fn close() {
         let _ = KillTimer(st.wnd, 1);
     }
     st.target = HWND::default();
+    st.vigia = HWND::default();
     st.on_yes = None;
     st.on_choice = None;
     st.contagem_fim = 0.0;
@@ -1170,6 +1173,13 @@ fn close() {
 /// alerta na tela (de outro programa ou do próprio Shell)
 pub fn aberto() -> bool {
     !g().target.0.is_null() || g().on_yes.is_some() || g().on_choice.is_some() || g().on_resp.is_some()
+}
+/// a pergunta que acabou de abrir (sem `alvo`) é sobre esta janela: se ela fechar (o programa saiu no meio da cópia), a
+/// pergunta some sem resposta, e a próxima não fica esperando por ela
+pub fn vigiar(h: HWND) {
+    let st = g();
+    st.vigia = h;
+    unsafe { SetTimer(st.wnd, 1, 300, None) };
 }
 /// um lugar do alerta foi escolhido (0 = cancelar, 1 = o padrão, 2 = o terceiro, 3.. = os de mais)
 fn responder(slot: i32) {
@@ -2831,7 +2841,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                     st.pendente = HWND::default();
                 }
                 _ => {
-                    if !st.target.0.is_null() && !IsWindow(st.target).as_bool() {
+                    if [st.target, st.vigia].iter().any(|j| !j.0.is_null() && !IsWindow(*j).as_bool()) {
                         close();
                     }
                 }

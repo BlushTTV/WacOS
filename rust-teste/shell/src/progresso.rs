@@ -1176,6 +1176,7 @@ fn pergunta_generica(sn: &WinSnap) -> bool {
     if !ok {
         return false;
     }
+    alertas::vigiar(hw(win));
     if perguntados().len() > 200 {
         perguntados().clear();
     }
