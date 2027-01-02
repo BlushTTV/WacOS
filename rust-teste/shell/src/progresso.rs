@@ -1437,6 +1437,29 @@ unsafe extern "system" fn back_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
 pub fn owns(h: HWND) -> bool {
     sh(|x| x.hidden.contains(&(h.0 as isize)))
 }
+#[test]
+fn hidden_windows_copy_window_is_left_off_screen_until_it_is_given_back() {
+    use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    unsafe extern "system" fn janela_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
+        DefWindowProcW(h, m, w_, l)
+    }
+    unsafe {
+        let wc = WNDCLASSW { lpfnWndProc: Some(janela_proc), hInstance: GetModuleHandleW(None).unwrap().into(), lpszClassName: w!("OperationStatusWindow"), ..Default::default() };
+        assert_ne!(RegisterClassW(&wc), 0);
+        let janela = |classe| CreateWindowExW(WINDOW_EX_STYLE(0), classe, w!("teste"), WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, None, None, wc.hInstance, None).unwrap();
+        let (copia, comum_) = (janela(w!("OperationStatusWindow")), janela(w!("STATIC")));
+        assert!(!crate::limites::copia_escondida(copia));
+        sh(|x| x.hidden.extend([copia.0 as isize, comum_.0 as isize]));
+        assert!(crate::limites::copia_escondida(copia));
+        assert!(!crate::limites::copia_escondida(comum_)); // um HWND reaproveitado por outro programa
+        show_original(copia, false);
+        assert!(!crate::limites::copia_escondida(copia));
+        sh(|x| x.hidden.remove(&(comum_.0 as isize)));
+        for h in [copia, comum_] {
+            let _ = DestroyWindow(h);
+        }
+    }
+}
 unsafe extern "system" fn ja_abertas_cb(h: HWND, _: LPARAM) -> BOOL {
     let mut c = [0u16; 32];
     let n = GetClassNameW(h, &mut c);

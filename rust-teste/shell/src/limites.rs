@@ -101,6 +101,12 @@ fn jogo_do_tamanho_do_monitor(h: HWND) -> bool {
 fn copia_de_travada(h: HWND) -> bool {
     shell::class_name(h) == "Ghost"
 }
+/// a janela de cópia do Windows que o progresso do Mac esconde à esquerda de todos os monitores: está fora da tela de
+/// propósito. As conferências de on_show (600 a 4500 ms) a traziam de volta e ela piscava no monitor da esquerda. Quando o
+/// progresso a devolve (show_original), volta a valer o limite normal.
+pub(crate) fn copia_escondida(h: HWND) -> bool {
+    shell::class_name(h) == "OperationStatusWindow" && crate::progresso::owns(h)
+}
 fn candidate(h: HWND) -> bool {
     unsafe {
         if !IsWindow(h).as_bool() || GetAncestor(h, GA_ROOT) != h || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
@@ -128,7 +134,7 @@ fn can_move(h: HWND, tid: u32, epoch: usize) -> bool {
     unsafe {
         epoch & 1 != 0 && EPOCH.load(Ordering::Acquire) == epoch && tid != 0
             && GetWindowThreadProcessId(h, None) == tid && IsWindowVisible(h).as_bool()
-            && !IsZoomed(h).as_bool() && !IsIconic(h).as_bool() && !in_move_size(h)
+            && !IsZoomed(h).as_bool() && !IsIconic(h).as_bool() && !in_move_size(h) && !copia_escondida(h)
     }
 }
 fn slide_thread(h: isize, from: RECT, to: RECT, tid: u32, epoch: usize) {
@@ -164,7 +170,7 @@ fn in_move_size(h: HWND) -> bool {
 /// na_hora = janela que acabou de aparecer: vai direto para o lugar (issue #29)
 fn clamp(h: HWND, na_hora: bool) {
     let epoch = EPOCH.load(Ordering::Acquire);
-    if epoch & 1 == 0 || !candidate(h) || crate::revelar::parked(h) || in_move_size(h) {
+    if epoch & 1 == 0 || !candidate(h) || crate::revelar::parked(h) || in_move_size(h) || copia_escondida(h) {
         return;
     }
     unsafe {
