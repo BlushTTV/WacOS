@@ -3,7 +3,7 @@
 //! esquerda) e "Aplicar a Todos" quando há vários. A resposta aperta os botões da janela do Windows (fora da tela) pela
 //! UI Automation, sem depender do idioma:
 //!  - "Substituir ou Ignorar Arquivos" (o bloco da janela de progresso, progresso.rs): IdTileKeepSource / KeepDest;
-//!  - Manter Ambos, ou cada arquivo com a sua resposta: IdTileDecideForEach abre "N Conflitos de Arquivo" (uma #32770
+//!  - Manter Ambos, ou vários arquivos (cada um perguntado pelo nome): IdTileDecideForEach abre "N Conflitos de Arquivo" (uma #32770
 //!    com uma caixa de marcar por lado e por arquivo); marcamos os lados como o Mac respondeu e apertamos Continuar;
 //!  - o "Copiar Arquivo" antigo (#32770 com "Copiar e Substituir", "Não copiar", "Copiar, mas manter os dois",
 //!    usado pelas pastas zip): o mesmo alerta, a resposta no botão dele.
@@ -32,13 +32,16 @@ pub enum Escolha {
     Ambos,
     Parar,
 }
-/// o que já foi respondido para o processo da cópia (o "Conflitos de Arquivo" que vem depois usa)
-#[derive(Clone, Copy, Debug)]
-enum Plano {
-    /// a mesma resposta para todos
-    Todos(Escolha),
-    /// a primeira já respondida; as outras perguntam uma a uma
-    CadaUm(Escolha),
+/// o que já se sabe da cópia de um processo (o "Conflitos de Arquivo" que vem depois usa)
+#[derive(Clone, Debug)]
+struct Plano {
+    /// a resposta para todos; None: perguntar arquivo por arquivo, pelo nome
+    todos: Option<Escolha>,
+    mover: bool,
+    /// o bloco da janela de progresso e a chave dele em PERGUNTADOS
+    win: isize,
+    tile: String,
+    chave: String,
 }
 static PLANOS: Mutex<Option<HashMap<u32, (Plano, Instant)>>> = Mutex::new(None);
 static PERGUNTADOS: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
@@ -79,11 +82,19 @@ pub fn quantos(t: &str) -> usize {
     if nome_entre_aspas(t).is_some() {
         return 1;
     }
-    let n: String = t.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+    // "1.234", "1,234" e "1 234" (espaço fixo) são um número só
+    let sep = |c: char| matches!(c, '.' | ',' | '\'' | '’' | '\u{a0}' | '\u{202f}');
+    let n: String = t.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || sep(*c)).filter(|c| c.is_ascii_digit()).collect();
     n.parse::<usize>().unwrap_or(1).max(1)
 }
 fn has(s_: &str, p: &str) -> bool {
     s_.to_lowercase().contains(&p.to_lowercase())
+}
+
+/// `aberta`: a pergunta espera a resposta; senão o Windows tem 4 s para seguir, e depois a janela dele volta
+fn marca_perguntado(chave: &str, aberta: bool) {
+    let t = Instant::now() + Duration::from_secs(if aberta { 3600 } else { 0 });
+    PERGUNTADOS.lock().unwrap().get_or_insert_with(HashMap::new).insert(chave.to_string(), t);
 }
 
 // ---------------------------------------------------------------- a pergunta do Mac (thread da interface)
@@ -174,31 +185,33 @@ pub fn pergunta(win: isize, tile: &str, texto: &str, item: &str, start: &str) ->
     let mover = has(start, "Moving") || has(start, "Movendo") || has(start, "Mover");
     let n = quantos(texto);
     let pid = pid_de(HWND(win as *mut _));
-    let (tile2, ch) = (tile.to_string(), chave.clone());
+    let plano = Plano { todos: None, mover, win, tile: tile.to_string(), chave: chave.clone() };
+    if n > 1 {
+        // esta janela só diz quantos são; os nomes estão na lista, e a pergunta sai de lá (conflitos_de_arquivo)
+        marca_perguntado(&chave, false);
+        guarda_plano(pid, plano);
+        log!("conflito: {n} arquivos, a pergunta sai da lista");
+        crate::progresso::comando(win, tile, "IdTileDecideForEach");
+        return true;
+    }
     let ok = pergunta_ui(
-        &if n > 1 { String::new() } else { nome.clone() },
+        &nome,
         mover,
-        n.saturating_sub(1),
-        Box::new(move |e, todos| {
-            if let Some(m) = PERGUNTADOS.lock().unwrap().as_mut() {
-                m.insert(ch, Instant::now());
-            }
-            let todos = todos || n <= 1;
-            let botao = match (e, todos) {
-                (Escolha::Parar, _) => "eltCancelButton",
-                (Escolha::Substituir, true) => "IdTileKeepSource",
-                (Escolha::Ignorar, true) => "IdTileKeepDest",
-                (Escolha::Ambos, true) => {
-                    guarda_plano(pid, Plano::Todos(Escolha::Ambos));
-                    "IdTileDecideForEach"
-                }
-                (e, false) => {
-                    guarda_plano(pid, Plano::CadaUm(e));
+        0,
+        Box::new(move |e, _| {
+            marca_perguntado(&plano.chave, false);
+            let (win, tile) = (plano.win, plano.tile.clone());
+            let botao = match e {
+                Escolha::Parar => "eltCancelButton",
+                Escolha::Substituir => "IdTileKeepSource",
+                Escolha::Ignorar => "IdTileKeepDest",
+                Escolha::Ambos => {
+                    guarda_plano(pid, Plano { todos: Some(e), ..plano });
                     "IdTileDecideForEach"
                 }
             };
-            log!("conflito: {e:?} (todos: {todos}) -> {botao}");
-            crate::progresso::comando(win, &tile2, botao);
+            log!("conflito: {e:?} -> {botao}");
+            crate::progresso::comando(win, &tile, botao);
         }),
     );
     if !ok {
@@ -207,7 +220,7 @@ pub fn pergunta(win: isize, tile: &str, texto: &str, item: &str, start: &str) ->
         }
         return false;
     }
-    log!("conflito: \"{nome}\" ({n}) na pergunta do Finder");
+    log!("conflito: \"{nome}\" na pergunta do Finder");
     true
 }
 
@@ -330,7 +343,7 @@ unsafe fn trata(h: HWND) {
     }
     // a última caixa da janela ("Ignorar N arquivos com a mesma data e tamanho") não é de um lado nem de outro
     let caixas: Vec<&El> = els.iter().filter(|e| e.tipo == UIA_CheckBoxControlTypeId && e.id != "eltSkipCheckbox").collect();
-    let continuar = els.iter().find(|e| e.tipo == UIA_ButtonControlTypeId && eh_continuar(&e.nome));
+    let continuar = els.iter().find(|e| e.tipo == UIA_ButtonControlTypeId && (e.id == "Continue" || eh_continuar(&e.nome)));
     let substituir = els.iter().find(|e| (e.tipo == UIA_ButtonControlTypeId || e.tipo == UIA_HyperlinkControlTypeId) && eh_substituir(&e.nome) && !eh_ambos(&e.nome));
     let ambos = els.iter().find(|e| (e.tipo == UIA_ButtonControlTypeId || e.tipo == UIA_HyperlinkControlTypeId) && eh_ambos(&e.nome));
     if caixas.len() >= 4 && continuar.is_some() {
@@ -343,8 +356,8 @@ unsafe fn trata(h: HWND) {
 }
 /// "N Conflitos de Arquivo": duas caixas no alto (todos de um lado, todos do outro) e um par por arquivo
 unsafe fn conflitos_de_arquivo(h: HWND, els: &[El], caixas: &[&El], continuar: &El) {
-    let pid = pid_de(h);
-    let plano = pega_plano(pid);
+    let plano = pega_plano(pid_de(h));
+    let _espera = plano.as_ref().map(|p| Espera::nova(&p.chave));
     let pares = (caixas.len() - 2) / 2;
     if pares == 0 || (caixas.len() - 2) % 2 != 0 {
         log!("conflito: \"Conflitos de Arquivo\" com {} caixas; fica a do Windows", caixas.len());
@@ -366,24 +379,19 @@ unsafe fn conflitos_de_arquivo(h: HWND, els: &[El], caixas: &[&El], continuar: &
         let i = els.iter().position(|e| e.e.as_raw() == c.e.as_raw()).unwrap_or(0);
         els.iter().skip(i + 1).find(|e| e.tipo == UIA_TextControlTypeId && !e.nome.trim().is_empty()).map(|e| e.nome.trim().to_string()).unwrap_or_default()
     };
-    let mover = els.iter().any(|e| eh_mover(&e.nome));
+    let mover = plano.as_ref().map_or_else(|| els.iter().any(|e| eh_mover(&e.nome)), |p| p.mover);
+    // com muitos, o Windows só monta os primeiros da lista; o título diz quantos são
+    let mut t = [0u16; 200];
+    let n = GetWindowTextW(h, &mut t).max(0) as usize;
+    let total = quantos(&String::from_utf16_lossy(&t[..n])).max(pares);
     let mut respostas: Vec<Escolha> = Vec::with_capacity(pares);
-    let mut todos: Option<Escolha> = match plano {
-        Some(Plano::Todos(e)) => Some(e),
-        _ => None,
-    };
+    let mut todos = plano.as_ref().and_then(|p| p.todos);
     for k in 0..pares {
         if let Some(e) = todos {
             respostas.push(e);
             continue;
         }
-        if k == 0 {
-            if let Some(Plano::CadaUm(e)) = plano {
-                respostas.push(e);
-                continue;
-            }
-        }
-        match pergunta_da_thread(nome_do_par(k), mover, pares - k - 1) {
+        match pergunta_da_thread(nome_do_par(k), mover, total - k - 1) {
             None => {
                 semwin::devolve(h);
                 return;
@@ -391,12 +399,30 @@ unsafe fn conflitos_de_arquivo(h: HWND, els: &[El], caixas: &[&El], continuar: &
             Some((Escolha::Parar, _)) => {
                 let _ = PostMessageW(h, WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0));
                 log!("conflito: parado no \"Conflitos de Arquivo\"");
+                if let Some(p) = &plano {
+                    // fechar a lista volta à pergunta da janela de progresso: a cópia para lá
+                    for _ in 0..40 {
+                        if !IsWindow(h).as_bool() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    crate::progresso::comando(p.win, &p.tile, "eltCancelButton");
+                }
                 return;
             }
             Some((e, t)) => {
                 respostas.push(e);
                 if t {
                     todos = Some(e);
+                } else if total > pares {
+                    // um a um, mas nem todos estão na lista montada: o resto fica na janela do Windows
+                    let (a, b) = lados(e);
+                    marcar(&caixas[2 + 2 * k].e, a);
+                    marcar(&caixas[3 + 2 * k].e, b);
+                    semwin::devolve(h);
+                    log!("conflito: {total} arquivos um a um; fica a lista do Windows");
+                    return;
                 }
             }
         }
@@ -421,6 +447,19 @@ unsafe fn conflitos_de_arquivo(h: HWND, els: &[El], caixas: &[&El], continuar: &
     std::thread::sleep(Duration::from_millis(1500));
     if IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() {
         semwin::devolve(h); // o Windows pediu mais alguma coisa (nenhum lado marcado...): a dele volta
+    }
+}
+/// enquanto a lista pergunta, a janela de progresso (ainda parada no conflito) continua fora da tela
+struct Espera(String);
+impl Espera {
+    fn nova(chave: &str) -> Self {
+        marca_perguntado(chave, true);
+        Espera(chave.to_string())
+    }
+}
+impl Drop for Espera {
+    fn drop(&mut self) {
+        marca_perguntado(&self.0, false);
     }
 }
 fn lados(e: Escolha) -> (bool, bool) {
@@ -468,9 +507,9 @@ mod testes {
     #[test]
     fn plano_e_janela() {
         assert!(!tem_plano(1));
-        guarda_plano(1, Plano::Todos(Escolha::Ambos));
+        guarda_plano(1, Plano { todos: Some(Escolha::Ambos), mover: false, win: 0, tile: String::new(), chave: String::new() });
         assert!(tem_plano(1) && !tem_plano(2));
-        assert!(matches!(pega_plano(1), Some(Plano::Todos(Escolha::Ambos))));
+        assert!(pega_plano(1).is_some_and(|p| p.todos == Some(Escolha::Ambos)));
         assert!(!tem_plano(1));
         assert!(eh_conflitos(["eltHeader", "eltTileSourceCheckbox"].into_iter()));
         assert!(!eh_conflitos(["MainInstruction", "CommandButton_1"].into_iter()));
@@ -481,6 +520,9 @@ mod testes {
         assert_eq!(nome_entre_aspas("O destino já tem um arquivo chamado “b.png”"), Some("b.png".into()));
         assert_eq!(quantos("The destination has 3 files with the same names"), 3);
         assert_eq!(quantos("The destination already has a file named \"a 2.txt\""), 1);
+        assert_eq!(quantos("Im Ziel sind 3 Dateien mit dem gleichen Namen vorhanden."), 3);
+        assert_eq!(quantos("1.234 Dateikonflikte"), 1234);
+        assert_eq!(quantos("O destino tem 1\u{a0}234 arquivos"), 1234);
         assert!(eh_continuar("Continue") && eh_continuar("&Continuar"));
         assert!(eh_substituir("Copy and Replace") && eh_ambos("Copy, but keep both files") && eh_nao("Don't copy"));
     }

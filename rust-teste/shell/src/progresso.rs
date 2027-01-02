@@ -385,7 +385,8 @@ unsafe fn read(uia: &IUIAutomation, cache: &IUIAutomationCacheRequest, all: &IUI
                                 let on = k.GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId).ok().and_then(|v| i32::try_from(&v).ok()) == Some(1);
                                 cur.perg_checks.push((id.clone(), name, on));
                             }
-                            // a frase com o nome do arquivo em conflito
+                            // a frase do conflito: com o nome do arquivo ou, quando são vários, com a quantidade
+                            "eltConflictInterruptDescription" => cur.conflito_texto = name,
                             _ if ty == UIA_TextControlTypeId && (name.contains('"') || name.contains('“')) => cur.conflito_texto = name,
                             // qualquer outro botão dentro do bloco é uma pergunta (substituir, pular...)
                             _ if ty == UIA_ButtonControlTypeId && eh_botao_de_interrupcao(&id, &name) => {
