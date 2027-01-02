@@ -2578,13 +2578,52 @@ fn traz_para_frente() {
         }
         let ft = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
         let me = GetCurrentThreadId();
-        let att = ft != 0 && ft != me && AttachThreadInput(me, ft, true).as_bool();
+        let parada = ft != 0 && ft != me && !responde(fg);
+        let att = !parada && ft != 0 && ft != me && AttachThreadInput(me, ft, true).as_bool();
         let _ = SetForegroundWindow(st.wnd);
+        if parada && GetForegroundWindow() != st.wnd {
+            shell::libera_frente();
+            let _ = SetForegroundWindow(st.wnd);
+        }
         let _ = SetFocus(st.wnd);
         if att {
             let _ = AttachThreadInput(me, ft, false);
         }
     }
+}
+/// a janela da frente ainda atende mensagens? A do app que acabou de cair não atende: com a fila de entrada junto com a
+/// dela, o SetForegroundWindow esperava o app morrer e a interface inteira parava (3 a 5 s medidos). O IsHungAppWindow só
+/// diz isso depois de 5 s. SMTO_BLOCK: nada entra no alerta enquanto espera
+fn responde(h: HWND) -> bool {
+    let mut r = 0usize;
+    unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, Some(&mut r)).0 != 0 }
+}
+#[test]
+fn window_of_a_stuck_app_is_recognized_quickly() {
+    use std::sync::mpsc::channel;
+    let (diz, ouve) = channel::<isize>();
+    let (solta, espera) = channel::<()>();
+    let app = std::thread::spawn(move || unsafe {
+        let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("teste"), WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, None, None, None, None).unwrap();
+        diz.send(h.0 as isize).unwrap();
+        // atende mensagens até o WM_APP; depois para, como um app que caiu
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() && m.message != WM_APP {
+            DispatchMessageW(&m);
+        }
+        diz.send(0).unwrap();
+        espera.recv().unwrap();
+        let _ = DestroyWindow(h);
+    });
+    let h = HWND(ouve.recv().unwrap() as *mut _);
+    assert!(responde(h));
+    unsafe { PostMessageW(h, WM_APP, WPARAM(0), LPARAM(0)).unwrap() };
+    ouve.recv().unwrap();
+    let t = std::time::Instant::now();
+    assert!(!responde(h));
+    assert!(t.elapsed().as_millis() < 1000);
+    solta.send(()).unwrap();
+    app.join().unwrap();
 }
 /// a caixa tem o texto de uma caixa de mensagem (o Static de id -1)?
 fn tem_texto_de_mensagem(h: HWND) -> bool {
