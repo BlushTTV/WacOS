@@ -284,6 +284,11 @@ fn botao_da_barra(id: &str, name: &str) -> bool {
             | "sluiten" | "đóng"
     )
 }
+/// partes de uma interrupção que não são resposta (ícone, textos). Os botões (eltInterruptRetryBtn, eltInterruptCancelBtn...)
+/// e a caixa "fazer isto para todos" têm o mesmo começo de id, mas vão para a pergunta
+fn so_marca_interrupcao(id: &str, ty: UIA_CONTROLTYPE_ID) -> bool {
+    id.starts_with("eltInterrupt") && ty != UIA_ButtonControlTypeId && ty != UIA_CheckBoxControlTypeId
+}
 fn eh_botao_de_interrupcao(id: &str, name: &str) -> bool {
     !["eltCancelButton", "Minimize", "Maximize", "Close", "Restore", "SmallIcon"].contains(&id) && !botao_da_barra(id, name)
 }
@@ -375,7 +380,7 @@ unsafe fn read(uia: &IUIAutomation, cache: &IUIAutomationCacheRequest, all: &IUI
                                 cur.interrupted = true;
                                 cur.perg_texto = name;
                             }
-                            _ if id.starts_with("eltInterrupt") => cur.interrupted = true,
+                            _ if so_marca_interrupcao(&id, ty) => cur.interrupted = true,
                             "IdTileKeepSource" => {
                                 cur.interrupted = true;
                                 cur.conflito = true;
@@ -1111,6 +1116,15 @@ fn repetidas() -> &'static mut HashMap<String, u32> {
     }
     m
 }
+/// o botão azul: o que tem o foco no Windows. Depois de um "Tentar Novamente" que não deu, o foco lá cai no Cancelar; o
+/// azul continua sendo o Tentar Novamente, senão os botões trocavam de lugar e o segundo clique cancelava a cópia
+fn botao_padrao(btns: &[(String, String, bool)]) -> usize {
+    let foco = btns.iter().position(|b| b.2).unwrap_or(0);
+    if btns.get(foco).is_some_and(|b| b.0 == "eltInterruptCancelBtn") {
+        return btns.iter().position(|b| b.0 == "eltInterruptRetryBtn").unwrap_or(foco);
+    }
+    foco
+}
 fn pergunta_generica(sn: &WinSnap) -> bool {
     let Some(t) = sn.tiles.iter().find(|x| x.interrupted && !x.conflito && !x.perg_btns.is_empty()) else { return false };
     if shell::setting("alertas_mac", "1") == "0" {
@@ -1146,7 +1160,7 @@ fn pergunta_generica(sn: &WinSnap) -> bool {
         titulo,
         info,
         botoes: t.perg_btns.iter().map(|b| alertas::tira_e(&b.1)).collect(),
-        padrao: t.perg_btns.iter().position(|b| b.2).unwrap_or(0),
+        padrao: botao_padrao(&t.perg_btns),
         cancelar: t.perg_btns.iter().position(|b| b.0 == "eltInterruptCancelBtn"),
         opcoes: t.perg_checks.iter().map(|c| alertas::Opcao { texto: c.1.clone(), marcado: c.2, radio: false }).collect(),
         icone: format!("doc:{}", t.item),
@@ -1531,7 +1545,27 @@ pub fn foto(tela_w: f32, tela_h: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::eh_botao_de_interrupcao;
+    use super::{botao_padrao, eh_botao_de_interrupcao, so_marca_interrupcao};
+    use comum::windows::Win32::UI::Accessibility::*;
+
+    #[test]
+    fn tentar_novamente_continua_sendo_o_azul() {
+        let b = |id: &str, foco: bool| (id.to_string(), String::new(), foco);
+        let (retry, skip, cancel) = ("eltInterruptRetryBtn", "eltInterruptSkipBtn", "eltInterruptCancelBtn");
+        assert_eq!(botao_padrao(&[b(retry, true), b(cancel, false)]), 0);
+        assert_eq!(botao_padrao(&[b(retry, false), b(cancel, true)]), 0);
+        assert_eq!(botao_padrao(&[b(retry, false), b(skip, true), b(cancel, false)]), 1);
+        assert_eq!(botao_padrao(&[b(skip, false), b(cancel, true)]), 1);
+        assert_eq!(botao_padrao(&[b(skip, false), b(cancel, false)]), 0);
+    }
+    #[test]
+    fn os_botoes_da_interrupcao_vao_para_a_pergunta() {
+        assert!(!so_marca_interrupcao("eltInterruptRetryBtn", UIA_ButtonControlTypeId));
+        assert!(!so_marca_interrupcao("eltInterruptCancelBtn", UIA_ButtonControlTypeId));
+        assert!(!so_marca_interrupcao("eltInterruptDoForAll", UIA_CheckBoxControlTypeId));
+        assert!(so_marca_interrupcao("eltInterruptIcon", UIA_ImageControlTypeId));
+        assert!(!so_marca_interrupcao("eltItemName", UIA_TextControlTypeId));
+    }
 
     #[test]
     fn botao_de_interrupcao_ignora_barra_de_titulo_em_outros_idiomas() {
