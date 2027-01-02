@@ -11,7 +11,7 @@
 //! `conflito_mac=0` desliga (volta a janela do Windows).
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -62,6 +62,10 @@ fn guarda_plano(pid: u32, p: Plano) {
 fn pega_plano(pid: u32) -> Option<Plano> {
     let mut g = PLANOS.lock().unwrap();
     g.as_mut().and_then(|m| m.remove(&pid)).filter(|(_, t)| t.elapsed() < Duration::from_secs(120)).map(|(p, _)| p)
+}
+/// a resposta foi dada e o "Conflitos de Arquivo" deste processo ainda não apareceu
+fn tem_plano(pid: u32) -> bool {
+    PLANOS.lock().unwrap().as_ref().and_then(|m| m.get(&pid)).is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(120))
 }
 /// o nome entre aspas da frase ("The destination already has a file named “x”")
 pub fn nome_entre_aspas(t: &str) -> Option<String> {
@@ -209,6 +213,21 @@ pub fn pergunta(win: isize, tile: &str, texto: &str, item: &str, start: &str) ->
 
 // ---------------------------------------------------------------- 2. as #32770: "Conflitos de Arquivo" e o "Copiar Arquivo" antigo
 
+/// as janelas que uma thread está vendo agora
+static VENDO: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
+/// as caixas de um arquivo no "Conflitos de Arquivo"
+const CAIXA_ORIGEM: &str = "eltTileSourceCheckbox";
+
+/// o "Conflitos de Arquivo", pelos ids dos elementos (alertas.rs o deixa para cá)
+pub fn eh_conflitos<'a>(mut ids: impl Iterator<Item = &'a str>) -> bool {
+    ids.any(|i| i == CAIXA_ORIGEM)
+}
+/// uma #32770 do próprio Shell: a mesa copia neste processo. Só interessa a que vem depois da resposta
+pub fn olhar_propria(h: HWND) {
+    if tem_plano(pid_de(h)) && semwin::tira_da_tela(h).is_some() {
+        olhar(h);
+    }
+}
 /// uma #32770 apareceu (semwin.rs): numa thread, vê se é uma das duas e responde pela pergunta do Mac
 pub fn olhar(h: HWND) {
     if !ligado() {
@@ -220,14 +239,21 @@ pub fn olhar(h: HWND) {
         return;
     }
     let hh = h.0 as isize;
+    if !VENDO.lock().unwrap().get_or_insert_with(HashSet::new).insert(hh) {
+        return;
+    }
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         trata(HWND(hh as *mut _));
         CoUninitialize();
+        if let Some(v) = VENDO.lock().unwrap().as_mut() {
+            v.remove(&hh);
+        }
     });
 }
 struct El {
     e: IUIAutomationElement,
+    id: String,
     nome: String,
     tipo: UIA_CONTROLTYPE_ID,
 }
@@ -236,7 +262,7 @@ unsafe fn elementos(uia: &IUIAutomation, h: HWND) -> Vec<El> {
     let Ok(root) = uia.ElementFromHandle(h) else { return v };
     let Ok(cond) = uia.CreateTrueCondition() else { return v };
     let Ok(cache) = uia.CreateCacheRequest() else { return v };
-    for p in [UIA_NamePropertyId, UIA_ControlTypePropertyId] {
+    for p in [UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_AutomationIdPropertyId] {
         let _ = cache.AddProperty(p);
     }
     let Ok(arr) = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache) else { return v };
@@ -244,7 +270,8 @@ unsafe fn elementos(uia: &IUIAutomation, h: HWND) -> Vec<El> {
         let Ok(e) = arr.GetElement(i) else { continue };
         let nome = e.CachedName().map(|b| b.to_string()).unwrap_or_default();
         let tipo = e.CachedControlType().unwrap_or_default();
-        v.push(El { e, nome, tipo });
+        let id = e.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default();
+        v.push(El { e, id, nome, tipo });
     }
     v
 }
@@ -296,12 +323,13 @@ unsafe fn trata(h: HWND) {
             return;
         }
         els = elementos(&uia, h);
-        if els.len() > 3 {
+        if els.len() > 3 && IsWindowVisible(h).as_bool() {
             break;
         }
         std::thread::sleep(Duration::from_millis(80));
     }
-    let caixas: Vec<&El> = els.iter().filter(|e| e.tipo == UIA_CheckBoxControlTypeId).collect();
+    // a última caixa da janela ("Ignorar N arquivos com a mesma data e tamanho") não é de um lado nem de outro
+    let caixas: Vec<&El> = els.iter().filter(|e| e.tipo == UIA_CheckBoxControlTypeId && e.id != "eltSkipCheckbox").collect();
     let continuar = els.iter().find(|e| e.tipo == UIA_ButtonControlTypeId && eh_continuar(&e.nome));
     let substituir = els.iter().find(|e| (e.tipo == UIA_ButtonControlTypeId || e.tipo == UIA_HyperlinkControlTypeId) && eh_substituir(&e.nome) && !eh_ambos(&e.nome));
     let ambos = els.iter().find(|e| (e.tipo == UIA_ButtonControlTypeId || e.tipo == UIA_HyperlinkControlTypeId) && eh_ambos(&e.nome));
@@ -309,6 +337,8 @@ unsafe fn trata(h: HWND) {
         conflitos_de_arquivo(h, &els, &caixas, continuar.unwrap());
     } else if let (Some(s_), Some(a)) = (substituir, ambos) {
         copiar_arquivo(h, &els, s_, a);
+    } else if pid_de(h) == std::process::id() || eh_conflitos(els.iter().map(|e| e.id.as_str())) {
+        semwin::devolve(h); // já estava fora da tela
     }
 }
 /// "N Conflitos de Arquivo": duas caixas no alto (todos de um lado, todos do outro) e um par por arquivo
@@ -318,13 +348,17 @@ unsafe fn conflitos_de_arquivo(h: HWND, els: &[El], caixas: &[&El], continuar: &
     let pares = (caixas.len() - 2) / 2;
     if pares == 0 || (caixas.len() - 2) % 2 != 0 {
         log!("conflito: \"Conflitos de Arquivo\" com {} caixas; fica a do Windows", caixas.len());
+        semwin::devolve(h);
         return;
     }
     if semwin::tira_da_tela(h).is_none() {
         return;
     }
-    // o nome de cada arquivo: o da caixa da esquerda do par, ou o primeiro texto depois dela
+    // o nome de cada arquivo: o título do par; sem ele, o da caixa da esquerda ou o primeiro texto depois dela
     let nome_do_par = |k: usize| -> String {
+        if let Some(t) = els.iter().filter(|e| e.id == "eltTileFileName").nth(k).filter(|e| !e.nome.trim().is_empty()) {
+            return t.nome.trim().to_string();
+        }
         let c = caixas[2 + 2 * k];
         if !c.nome.trim().is_empty() {
             return c.nome.trim().to_string();
@@ -431,6 +465,16 @@ unsafe fn copiar_arquivo(h: HWND, els: &[El], substituir: &El, ambos: &El) {
 #[cfg(test)]
 mod testes {
     use super::*;
+    #[test]
+    fn plano_e_janela() {
+        assert!(!tem_plano(1));
+        guarda_plano(1, Plano::Todos(Escolha::Ambos));
+        assert!(tem_plano(1) && !tem_plano(2));
+        assert!(matches!(pega_plano(1), Some(Plano::Todos(Escolha::Ambos))));
+        assert!(!tem_plano(1));
+        assert!(eh_conflitos(["eltHeader", "eltTileSourceCheckbox"].into_iter()));
+        assert!(!eh_conflitos(["MainInstruction", "CommandButton_1"].into_iter()));
+    }
     #[test]
     fn frases() {
         assert_eq!(nome_entre_aspas("The destination already has a file named \"a.txt\""), Some("a.txt".into()));

@@ -1972,6 +1972,8 @@ enum Volta {
     Task { ids: Vec<i32>, radios: Vec<i32>, ini: Vec<bool> },
     /// as outras: o id e o nome (UI Automation) de cada botão e de cada opção, e como as opções estavam
     Uia { botoes: Vec<(String, String)>, opcoes: Vec<(String, String)>, ini: Vec<bool> },
+    /// o "Conflitos de Arquivo": quem responde é conflito_windows.rs
+    Conflito,
 }
 struct Lido {
     p: Pergunta,
@@ -2152,6 +2154,9 @@ unsafe fn ler_uia(u: &IUIAutomation, dlg: HWND) -> Option<Lido> {
         let ini = p.opcoes.iter().map(|o| o.marcado).collect();
         return Some(Lido { p, volta: Volta::Task { ids, radios, ini }, tipo: "TaskDialog" });
     }
+    if crate::conflito_windows::ligado() && crate::conflito_windows::eh_conflitos(els.iter().map(|e| e.id.as_str())) {
+        return Some(Lido { p, volta: Volta::Conflito, tipo: "conflito" });
+    }
     // as outras (a "Este app não pode ser executado no PC"): os textos, os botões e as opções que houver; com campo,
     // lista, árvore ou abas é um formulário, e fica o do Windows
     let formulario = [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId, UIA_ListControlTypeId, UIA_TreeControlTypeId, UIA_TabControlTypeId, UIA_DocumentControlTypeId, UIA_DataGridControlTypeId];
@@ -2220,6 +2225,12 @@ fn lido(k: isize, r: Option<Lido>) {
     let dlg = HWND(k as *mut _);
     let Some(pos) = st.lendo.iter().position(|x| x.0 == k) else { return };
     let (_, _, wr) = st.lendo.remove(pos);
+    if matches!(r, Some(Lido { volta: Volta::Conflito, .. })) {
+        // continua fora da tela; conflito_windows.rs responde ou a devolve
+        crate::conflito_windows::olhar(dlg);
+        desvela(dlg);
+        return;
+    }
     let Some(l) = r.filter(|_| unsafe { IsWindow(dlg).as_bool() } && !aberto()) else {
         log!("alertas: a caixa não deu para ler ou já há um alerta; fica a do Windows");
         devolve_tudo(dlg);
@@ -2253,6 +2264,7 @@ fn lido(k: isize, r: Option<Lido>) {
             let botao = usize::try_from(idx).ok().and_then(|i| botoes.get(i).cloned());
             mandar(Trabalho::Agir { dlg: k, botao, marcar });
         }),
+        Volta::Conflito => return,
     };
     unsafe {
         let _ = SetPropW(dlg, w!("ShellAlertaPego"), HANDLE(1 as *mut _));

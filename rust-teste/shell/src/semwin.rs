@@ -11,6 +11,8 @@ use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use crate::{log, shell};
 
 static mut GANCHO: HWINEVENTHOOK = HWINEVENTHOOK(std::ptr::null_mut());
+/// só as #32770 deste processo (o GANCHO pula as próprias)
+static mut GANCHO_PROPRIO: HWINEVENTHOOK = HWINEVENTHOOK(std::ptr::null_mut());
 
 /// chamado pelo main antes do laço do Shell: espera a janela de mensagens do Shell e liga o gancho na thread dela
 pub fn agendar() {
@@ -31,6 +33,10 @@ fn iniciar() {
             return;
         }
         GANCHO = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | shell::sem_proprio());
+        if shell::sem_proprio() != 0 {
+            let eu = comum::windows::Win32::System::Threading::GetCurrentProcessId();
+            GANCHO_PROPRIO = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show_proprio), eu, 0, WINEVENT_OUTOFCONTEXT);
+        }
     }
     crate::menus_uia::iniciar();
     log!("semwin: gancho das janelas do Windows ligado");
@@ -41,6 +47,11 @@ pub fn parar() {
         if !GANCHO.is_invalid() {
             let _ = UnhookWinEvent(GANCHO);
             GANCHO = HWINEVENTHOOK::default();
+        }
+        #[allow(static_mut_refs)]
+        if !GANCHO_PROPRIO.is_invalid() {
+            let _ = UnhookWinEvent(GANCHO_PROPRIO);
+            GANCHO_PROPRIO = HWINEVENTHOOK::default();
         }
     }
 }
@@ -108,6 +119,12 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _ev: u32, h: HWND, obj: i32,
         return;
     }
     crate::abrir_com::olhar(h, &cls);
+}
+/// a mesa copia dentro do Shell: o "Conflitos de Arquivo" dessa cópia nasce neste processo
+unsafe extern "system" fn on_show_proprio(_: HWINEVENTHOOK, _ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
+    if obj == OBJID_WINDOW.0 && !h.0.is_null() && GetAncestor(h, GA_ROOT) == h && shell::class_name(h) == "#32770" {
+        crate::conflito_windows::olhar_propria(h);
+    }
 }
 
 /// uma janela do Explorador (ou a mesa) com a pasta e a seleção dela
